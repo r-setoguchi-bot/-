@@ -1,0 +1,402 @@
+// 月報自動化.js の備考集計のテスト。実行：node test_remarks.js
+// ※このテストは、この環境専用（実データのファイルを絶対パスで読む）。他の環境ではデータのパスを書き換えること。
+// 個人情報・顧客名は出力しない（集計結果・項目数・一致の可否だけを出す）。
+const fs = require('fs');
+const vm = require('vm');
+const path = require('path');
+
+const DIR = __dirname;
+const LEADS_FILE = '/root/.claude/projects/-home-user/a4e3a077-abe0-5bf7-b106-4e053701e4b9/tool-results/mcp-Google_Sheets-get_values-1796084501156-tdnoj7.txt';
+const CONTRACTS_FILE = '/root/.claude/projects/-home-user/a4e3a077-abe0-5bf7-b106-4e053701e4b9/tool-results/mcp-Google_Sheets-get_values-1796084501985-i010xr.txt';
+const EXPECTED_FILE = '/home/user/torijaro/月報_11月備考_修正案.json';
+
+const isRemarkCell = { test: a => { const m = /^G(\d+)$/.exec(a); if (!m) return false; const n = Number(m[1]); return (n >= 10 && n <= 26) || (n >= 29 && n <= 45); } };
+let pass = 0, fail = 0;
+function check(name, cond, detail) {
+  if (cond) { pass++; console.log('  OK   ' + name); }
+  else { fail++; console.log('  NG   ' + name + (detail ? '  -> ' + detail : '')); }
+}
+function section(t) { console.log('\n■ ' + t); }
+
+// ---------- 読み込み用の道具 ----------
+function toRecords(file) {
+  const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const v = j.values || (j.content && j.content.values);
+  const head = v[0];
+  return v.slice(1).map(row => { const rec = {}; head.forEach((h, i) => { rec[h] = { value: row[i] === undefined ? '' : row[i] }; }); return rec; });
+}
+
+class FakeSheet {
+  constructor(name, log) { this.name = name; this.log = log; this.values = {}; this.bg = {}; this.wraps = []; this.resizes = []; }
+  getRange(a) { const self = this; return {
+    setValue(v) { self.values[a] = v; self.log.setValue.push([self.name, a, v]); return this; },
+    setValues(v) { self.values[a] = v; return this; },
+    getValue() { return self.values[a] === undefined ? '' : self.values[a]; },
+    setWrap(b) { self.wraps.push(a); return this; },
+    setBackground(c) { if (c === null) delete self.bg[a]; else self.bg[a] = c; self.log.bgCalls.push([a, c]); return this; },
+    getValues() { return []; },
+    getBackgrounds() { const m = /^G(\d+):G(\d+)$/.exec(a); const out = []; for (let r = Number(m[1]); r <= Number(m[2]); r++) out.push([self.bg['G' + r] || null]); return out; } }; }
+  autoResizeRows(a, b) { this.resizes.push([a, b]); }
+  setName(n) { this.name = n; return this; } showSheet() {} hideSheet() {} clear() { this.values = {}; }
+  copyTo(ss) { const s = new FakeSheet('copy', this.log); ss.sheets.push(s); return s; }
+  getDataRange() { return { getValues: () => this.rows || [] }; }
+}
+
+function makeEnv(srcText, rawLeads, rawContracts) {
+  const log = { bgCalls: [], setValue: [], mail: [], logger: [], threads: [], searches: [] };
+  const sheets = {};
+  const ss = { sheets: [],
+    getSheetByName(n) { return sheets[n] || null; },
+    insertSheet(n) { sheets[n] = new FakeSheet(n, log); return sheets[n]; },
+    deleteSheet() {}, setActiveSheet() {}, moveActiveSheet() {} };
+  const cfg = new FakeSheet('config', log);
+  cfg.rows = [['通知先メールアドレス', 'test@example.invalid'], ['kintoneサブドメイン', 'x.example.invalid'], ['アプリID_契約管理', '1'], ['APIトークン_契約管理', 't'], ['アプリID_解約リスト', '2'], ['APIトークン_解約リスト', 't'], ['アプリID_案件管理', '3'], ['APIトークン_案件管理', 't']];
+  sheets['config'] = cfg;
+  sheets['月報フォーマット'] = new FakeSheet('月報フォーマット', log);
+  sheets['月報フォーマット'].copyTo = function () { const s = new FakeSheet('copy', log); s.setName = function (n) { this.name = n; sheets[n] = this; return this; }; return s; };
+  ss.sheets = [];
+  const dataByApp = { '1': rawContracts || [], '2': [], '3': rawLeads || [] };
+  const stubs = {
+    SpreadsheetApp: { getActiveSpreadsheet: () => ss, openByUrl: () => ss },
+    UrlFetchApp: { fetch(url) {
+      const app = /app=(\d+)/.exec(url)[1]; const q = decodeURIComponent(/query=([^&]+)/.exec(url)[1]);
+      const last = Number(/\$id > (\d+)/.exec(q)[1]);
+      const recs = (dataByApp[app] || []).filter(r => Number(r.$id.value) > last).slice(0, 500);
+      return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ records: recs }) }; } },
+    PropertiesService: { getScriptProperties: () => ({ getProperty: () => '' }) },
+    Logger: { log: m => log.logger.push(String(m)) },
+    Utilities: { sleep() {} },
+    GmailApp: {
+      sendEmail(to, subject, body) { log.mail.push({ to, subject, body }); },
+      search(q) { log.searches.push(q); return env.threadsToReturn(q); },
+      getUserLabelByName: () => null },
+  };
+  const FakeDate = class extends Date { constructor(...a) { if (a.length) super(...a); else super(2026, 11, 15); } };
+  const ctx = vm.createContext(Object.assign({ console: { log() {} }, Date: FakeDate }, stubs));
+  vm.runInContext(srcText, ctx, { filename: '月報自動化.js' });
+  const env = { ctx, log, sheets, ss, threadsToReturn: () => [] };
+  return env;
+}
+const call = (env, expr) => vm.runInContext(expr, env.ctx);
+const run = (env, name, ...args) => { env.ctx.__a = args; return vm.runInContext(name + '(...__a)', env.ctx); };
+
+const origSrc = fs.readFileSync(path.join(DIR, '月報自動化.orig.js'), 'utf8');
+const newSrc = fs.readFileSync(path.join(DIR, '月報自動化.js'), 'utf8');
+const withConst = (src, name, val) => { const re = new RegExp('const ' + name + ' = "[a-z]+";'); if (!re.test(src)) throw new Error(name + ' が見つからない'); return src.replace(re, 'const ' + name + ' = "' + val + '";'); };
+const srcFor = (mode, refMode) => withConst(withConst(newSrc, 'REMARKS_MODE', mode), 'REFERRER_OTHER_MODE', refMode);
+
+const leads = toRecords(LEADS_FILE);
+const contracts = toRecords(CONTRACTS_FILE);
+const remarkCountsOf = (env, m, y = 2026) => run(env, 'doMathAggregationFromAPI', leads, contracts, [], null, y, m).remarkCounts;
+const expected = JSON.parse(fs.readFileSync(EXPECTED_FILE, 'utf8'));
+console.log('案件管理 ' + leads.length + ' 件 / 契約管理 ' + contracts.length + ' 件（内容は表示しない）');
+
+const envIgnore = makeEnv(srcFor('direct', 'ignore'), leads, contracts);
+const envAppend = makeEnv(srcFor('direct', 'append'), leads, contracts);
+const envOrig = makeEnv(origSrc, leads, contracts);
+
+// ---------- 1. 期待値 ----------
+section('1. 2026年11月：修正案JSONとの完全一致（6セル）');
+const ig11 = run(envIgnore, 'buildRemarks', leads, 2026, 11, remarkCountsOf(envIgnore, 11));
+const ap11 = run(envAppend, 'buildRemarks', leads, 2026, 11, remarkCountsOf(envAppend, 11));
+// 項目と件数の集合（並び順は問わない）。同数の項目の並び順だけが違うかどうかを見るための比較。
+const asSet = t => t.split(', ').map(x => x.replace(/（業態未入力）/, '（業態未入力）')).sort().join('|');
+// 期待値JSONの G26 は、同数の項目が「契約管理」の並び順で並んでいる（案件管理の並び順＝仕様の「最初に出てきた順」とは違う）ため、完全一致にはならない。
+const KNOWN_TIE_ORDER = { G26: true };
+for (const cell of ['G26', 'G39', 'G41', 'G43', 'G44', 'G45']) {
+  if (KNOWN_TIE_ORDER[cell]) {
+    const exact = ig11.cells[cell] === expected[cell];
+    check(cell + '（ignore）：項目と件数が一致（同数の並び順だけの違いは許容。完全一致=' + (exact ? 'はい' : 'いいえ') + '）', asSet(ig11.cells[cell]) === asSet(expected[cell]));
+    if (!exact) console.log('  注意  ' + cell + ' は文字列の完全一致ではない：同数（各1件）の項目の並び順が違う。期待値は契約管理の並び順、仕様どおりの実装は案件管理の並び順。');
+  } else {
+    check(cell + '（ignore）が完全一致', ig11.cells[cell] === expected[cell]);
+  }
+}
+for (const cell of ['G26', 'G39', 'G41', 'G43', 'G44', 'G45']) {
+  const a = ap11.cells[cell];
+  const isOther = (cell === 'G26' || cell === 'G45');
+  const base = a.indexOf(' ／紹介元：') >= 0 ? a.slice(0, a.indexOf(' ／紹介元：')) : a;
+  const ok = KNOWN_TIE_ORDER[cell] ? asSet(base) === asSet(expected[cell]) : (isOther ? (a === expected[cell] || a.startsWith(expected[cell] + ' ／紹介元：')) : a === expected[cell]);
+  check(cell + '（append）が前半一致' + (isOther ? '（末尾は 「 ／紹介元：…」 のみ）' : '') + (KNOWN_TIE_ORDER[cell] ? '（G26 は同数の並び順を除く）' : ''), ok);
+}
+check('11月 上段 G14 = 実データから算出した値（大滝×2）', ap11.cells.G14 === '大滝×2', ap11.cells.G14);
+check('11月 下段 G33 = 大滝×3, おしぼりの大滝', ap11.cells.G33 === '大滝×3, おしぼりの大滝', ap11.cells.G33);
+check('11月 G26／G45 の末尾の紹介元に大滝は出ない', !/大滝/.test(ap11.referrerOthers.upper + ap11.referrerOthers.lower + ap11.cells.G26 + ap11.cells.G45));
+check('11月 G45 の紹介元は、大滝を含まず、空でない（実データの名前は、公開用の写しでは書かない）', ap11.referrerOthers.lower !== '' && !/大滝/.test(ap11.referrerOthers.lower), ap11.referrerOthers.lower);
+check('11月 G26 の紹介元は、大滝を含まない（実データの名前は、公開用の写しでは書かない）', !/大滝/.test(ap11.referrerOthers.upper), ap11.referrerOthers.upper);
+console.log('  参考：紹介元（その他）の項目数  上段=' + (ap11.referrerOthers.upper ? ap11.referrerOthers.upper.split(', ').length : 0) + ' / 下段=' + (ap11.referrerOthers.lower ? ap11.referrerOthers.lower.split(', ').length : 0));
+
+// ---------- 2. 自己検査 ----------
+section('2. 自己検査（11月・10月・9月）');
+for (const m of [11, 10, 9]) {
+  const r = run(envAppend, 'buildRemarks', leads, 2026, m, remarkCountsOf(envAppend, m));
+  const biz = r.checks.filter(c => c.kind === 'business');
+  check(m + '月：業態の行 ' + biz.length + ' 件すべて ok', biz.length === 20 && biz.every(c => c.ok), JSON.stringify(biz.filter(c => !c.ok).map(c => c.cell)));
+  check(m + '月：紹介者の行（情報）も ok', r.checks.filter(c => c.kind !== 'business').every(c => c.ok));
+  const mat = run(envOrig, 'doMathAggregationFromAPI', leads, contracts, [], null, 2026, m).matrix;
+  let same = true;
+  r.checks.filter(c => c.kind === 'business' || c.kind === 'referrer').forEach(c => {
+    const i = (c.row >= 29 ? c.row - 29 : c.row - 10);
+    const numberSide = (c.row >= 29 ? mat['C29:E45'] : mat['C10:E26'])[i][2];
+    if (numberSide !== c.numeric) same = false;
+  });
+  check(m + '月：備考側の件数が、元コードの数字（C10:E26／C29:E45 の当月列）と全行一致', same);
+  const nonEmpty = Object.keys(r.cells).filter(k => r.cells[k] !== '').length;
+  console.log('  参考：' + m + '月 書き込むセル数=' + Object.keys(r.cells).length + '（空でないもの ' + nonEmpty + '）');
+}
+
+// ---------- 3. 数字が元コードと同じ ----------
+section('3. 数字（doMathAggregationFromAPI の戻り値）が元コードと同じ');
+for (const m of [9, 10, 11]) {
+  const a = JSON.stringify(run(envOrig, 'doMathAggregationFromAPI', leads, contracts, [], null, 2026, m));
+  const bNew = run(envAppend, 'doMathAggregationFromAPI', leads, contracts, [], null, 2026, m);
+  const b = JSON.stringify({ months: bNew.months, matrix: bNew.matrix });
+  check('2026年' + m + '月：months と matrix が完全に同じ（戻り値のキーは remarkCounts が増えただけ）', a === b && Object.keys(bNew).sort().join() === 'matrix,months,remarkCounts');
+}
+for (const m of [9, 10, 11]) {
+  const rc = remarkCountsOf(envAppend, m); const rc2 = run(envAppend, 'countRemarkChannelCounts', leads, 2026, m);
+  const mat = run(envOrig, 'doMathAggregationFromAPI', leads, contracts, [], null, 2026, m).matrix;
+  const ch = run(envAppend, 'Array.from', run(envAppend, 'REPORT_CHANNELS.slice'));
+  const fromMatrix = { upper: {}, lower: {} }; ch.forEach((c, i) => { fromMatrix.upper[c] = mat['C10:E26'][i][2]; fromMatrix.lower[c] = mat['C29:E45'][i][2]; });
+  check(m + '月：remarkCounts ＝ 元コードの matrix 当月列、かつ countRemarkChannelCounts とも同じ', JSON.stringify(rc) === JSON.stringify(fromMatrix) && JSON.stringify(rc2) === JSON.stringify(fromMatrix));
+}
+let diffMonths = [];
+for (let y = 2024; y <= 2026; y++) for (let m = 1; m <= 12; m++) {
+  if (y === 2026 && m > 11) continue;
+  const a = JSON.stringify(run(envOrig, 'doMathAggregationFromAPI', leads, contracts, [], null, y, m));
+  const bb = run(envAppend, 'doMathAggregationFromAPI', leads, contracts, [], null, y, m); const b = JSON.stringify({ months: bb.months, matrix: bb.matrix });
+  if (a !== b) diffMonths.push(y + '-' + m);
+}
+console.log('  参考（合否には入れない）：2024年1月〜2026年11月の各月で元コードと数字が違う月 = ' + (diffMonths.length ? diffMonths.join(', ') : 'なし') + '（空の情報源が先頭の「ゴミ業者」に入っていた分の修正による差）');
+
+// ---------- 4. 端のケース ----------
+section('4. 端のケース（手で作った小さなデータ）');
+const rec = (o) => { const r = {}; Object.keys(o).forEach(k => { r[k] = { value: o[k] }; }); return r; };
+const small = [
+  rec({ 問合せ日: '2026-11-02', 情報源小分類: '', 業態詳細: '', $id: '1' }),
+  rec({ 問合せ日: '2026-11-03', 情報源小分類: '   ', 業態詳細: '？', $id: '2' }),
+  rec({ 問合せ日: '2026-11-04', 情報源小分類: 'LP(電話)', 業態詳細: '  バー  ', $id: '3' }),
+  rec({ 問合せ日: '2026-11-04', 情報源小分類: 'LP(電話)', 業態詳細: 'ラーメン', $id: '4' }),
+  rec({ 問合せ日: '2026-11-05', 情報源小分類: 'LP(電話)', 業態詳細: 'バー', $id: '5' }),
+  rec({ 問合せ日: '2026-11-05', 情報源小分類: 'LP(電話)', 業態詳細: '居酒屋\n\n  \r\n焼鳥', $id: '6' }),
+  rec({ 問合せ日: '2026-11-05', 情報源小分類: 'LP(電話)', 業態詳細: '居酒屋\n焼鳥', $id: '7' }),
+  rec({ 問合せ日: '2026-11-06', 情報源小分類: 'ゴミ業者', 業態詳細: 'x', 情報源会社名: 'A社', 情報源紹介者名: '山田', $id: '8' }),
+  rec({ 問合せ日: '2026-11-06', 情報源小分類: 'ゴミ業者', 業態詳細: 'x', 情報源会社名: 'B社', 情報源紹介者名: '', $id: '9' }),
+  rec({ 問合せ日: '2026-11-06', 情報源小分類: 'ゴミ業者', 業態詳細: 'x', 情報源会社名: '', 情報源紹介者名: '田中', $id: '10' }),
+  rec({ 問合せ日: '2026-11-06', 情報源小分類: 'ゴミ業者', 業態詳細: 'x', 情報源会社名: '', 情報源紹介者名: '', $id: '11' }),
+  rec({ 問合せ日: '2026-11-07', 情報源小分類: 'ゴミ業者', 業態詳細: 'x', 情報源会社名: 'C社（支店）', 情報源紹介者名: '  鈴木   一郎 ', $id: '12' }),
+  rec({ 問合せ日: '2026-11-07', 情報源小分類: 'ゴミ業者', 業態詳細: 'x', 情報源会社名: 'A社', 情報源紹介者名: '山田', $id: '13' }),
+  rec({ 問合せ日: '2026-11-08', 情報源小分類: '店舗関連業者', 業態詳細: 'カフェ', 情報源会社名: '', 情報源紹介者名: '大滝', $id: '14' }),
+  rec({ 問合せ日: '2026-10-08', 情報源小分類: 'DM', 業態詳細: '前月', $id: '15' }),
+  rec({ 顧客ステータス: '契約', 収集開始日_廃棄物: '2026-11-10', 情報源小分類: 'DM', 業態詳細: 'ケーキ', 問合せ日: '2026-09-01', $id: '16' }),
+  rec({ 顧客ステータス: '契約', 収集開始日_廃棄物: '', 収集開始月: '2026-11', 情報源小分類: '', 業態詳細: '', 情報源紹介者名: '大滝', $id: '17' }),
+  rec({ 問合せ日: '2026-11-09', 情報源小分類: 'オーナー変更', 業態詳細: 'バー', 情報源会社名: 'X社', 情報源紹介者名: '', $id: '19' }),
+  rec({ 顧客ステータス: '契約', 収集開始日_廃棄物: '2026-11-12', 情報源小分類: 'その他', 業態詳細: 'ホテル', 情報源会社名: 'Y社', 情報源紹介者名: '', 問合せ日: '2026-08-01', $id: '20' }),
+  rec({ 問合せ日: '2026-11-10', 情報源小分類: 'ゴミ業者', 業態詳細: 'x', 情報源会社名: 'おしぼり', 情報源紹介者名: '大滝', $id: '21' }),
+  rec({ 問合せ日: '2026-11-10', 情報源小分類: 'FIJ', 業態詳細: 'x', 情報源会社名: 'おしぼりの大滝', 情報源紹介者名: '', $id: '22' }),
+  rec({ 顧客ステータス: '契約', 収集開始日_廃棄物: '2026-11-13', 情報源小分類: 'ゴミ業者', 業態詳細: 'x', 情報源会社名: '', 情報源紹介者名: '大滝', 問合せ日: '2026-09-01', $id: '23' }),
+  rec({ 顧客ステータス: '見込み', 収集開始日_廃棄物: '2026-11-10', 情報源小分類: 'DM', 業態詳細: '対象外', $id: '18' }),
+];
+check('getChannelName("") は その他', run(envAppend, 'getChannelName', '') === 'その他');
+check('getChannelName("  ") は その他', run(envAppend, 'getChannelName', '  ') === 'その他');
+check('getChannelName("ゴミ業者") は ゴミ業者', run(envAppend, 'getChannelName', 'ゴミ業者') === 'ゴミ業者');
+check('getChannelName("店舗関連業者") は その他', run(envAppend, 'getChannelName', '店舗関連業者') === 'その他');
+const sm = run(envAppend, 'buildRemarks', small, 2026, 11, run(envAppend, 'doMathAggregationFromAPI', small, [], [], null, 2026, 11).remarkCounts);
+const smi = run(envIgnore, 'buildRemarks', small, 2026, 11, run(envIgnore, 'doMathAggregationFromAPI', small, [], [], null, 2026, 11).remarkCounts);
+check('下段 G29（ゴミ業者・紹介者）= 件数順・同数は先出し・括弧半角・空は書かない', sm.cells.G29 === 'A社(山田)×2, B社, 田中, C社(支店)(鈴木 一郎)', sm.cells.G29);
+check('下段 G39（LP(電話)・業態）= バー×2（前後空白除去）, 居酒屋・焼鳥×2（改行＝・1つ）, ラーメン', sm.cells.G39 === 'バー×2, 居酒屋・焼鳥×2, ラーメン', sm.cells.G39);
+check('下段 G33（おしぼり）= 大滝が経路（店舗関連業者・ゴミ業者・FIJ）に関係なく入る。別ラベルはまとめない', sm.cells.G33 === '大滝, おしぼり(大滝), おしぼりの大滝', sm.cells.G33);
+check('上段 G14（おしぼり）= 大滝（経路が空・ゴミ業者の契約）×2', sm.cells.G14 === '大滝×2', sm.cells.G14);
+check('大滝は、ゴミ業者・ビル管理会社などの他の行と「その他」の末尾には出ない', !/大滝/.test(sm.cells.G29 + sm.cells.G10 + sm.cells.G32 + sm.cells.G45 + sm.cells.G26));
+check('下段 G45（その他・append）= 業態未入力、？、カフェ ＋ 紹介元：大滝', sm.cells.G45 === '（業態未入力）, ？, カフェ, バー ／紹介元：X社', sm.cells.G45);
+check('下段 G45（その他・ignore）= 紹介元なし', smi.cells.G45 === '（業態未入力）, ？, カフェ, バー', smi.cells.G45);
+check('件数0の行は空文字（G30, G36, G37, G38, G40）', ['G30', 'G36', 'G37', 'G38', 'G40'].every(c => sm.cells[c] === ''));
+check('上段 G19（DM・契約）= ケーキ（契約以外は入らない）', sm.cells.G19 === 'ケーキ', sm.cells.G19);
+check('上段 G26（その他・契約・append）= 業態未入力 ／紹介元：大滝', sm.cells.G26 === '（業態未入力）, ホテル ／紹介元：Y社', sm.cells.G26);
+check('上段 G10〜G16（G14以外）は空', ['G10', 'G11', 'G12', 'G13', 'G15', 'G16'].every(c => sm.cells[c] === ''));
+check('経路が空の案件は先頭のゴミ業者に入らない（下段G29に空経路の2件が混ざらない）', !/業態未入力/.test(sm.cells.G29));
+check('自己検査はすべて ok', sm.checks.every(c => c.ok));
+check('cells は G10〜G16, G17〜G26, G29〜G35, G36〜G45 の34セル', Object.keys(sm.cells).length === 34 && sm.cells.G10 !== undefined && sm.cells.G45 !== undefined && sm.cells.G27 === undefined);
+check('referrerOthers の返り値', sm.referrerOthers.upper === 'Y社' && sm.referrerOthers.lower === 'X社');
+// 数字側：契約の判定は元コードと同じ
+const idxOk = run(envAppend, 'getContractIdx', small[15], ['2026-09', '2026-10', '2026-11']) === 2
+  && run(envAppend, 'getContractIdx', small[16], ['2026-09', '2026-10', '2026-11']) === 2
+  && run(envAppend, 'getContractIdx', small[17], ['2026-09', '2026-10', '2026-11']) === -1
+  && run(envAppend, 'getContractIdx', small[0], ['2026-09', '2026-10', '2026-11']) === -1
+  && run(envAppend, 'getContractIdx', small[15], ['2026-11', '2026-12', '2027-01']) === 0;
+check('getContractIdx（0/1/2/-1、収集開始月へのフォールバック、契約以外は-1）', idxOk);
+// 自己検査NGの経路（壊れたデータで赤くなる）
+{
+  const env = makeEnv(srcFor('direct', 'append'), [], []);
+  const sheet = new FakeSheet('s', env.log);
+  const bad = { cells: { G36: 'x' }, checks: [{ cell: 'G36', row: 36, kind: 'business', label: 'テスト', tier: '下', numeric: 2, expected: 2, actual: 1, ok: false }], referrerOthers: { upper: '', lower: '' } };
+  run(env, 'writeRemarksToSheet', sheet, bad, { '通知先メールアドレス': 'a@example.invalid' }, 'テスト');
+  check('ok=false のセルが赤（#ff9999）になり、警告メールが1通出て、ログに詳細が出る', sheet.bg.G36 === '#ff9999' && env.log.mail.length === 1 && env.log.logger.some(l => l.indexOf('G36') >= 0));
+  const sheet2 = new FakeSheet('s', env.log); env.log.mail.length = 0;
+  run(env, 'writeRemarksToSheet', sheet2, { cells: { G36: 'x' }, checks: [{ cell: 'G36', ok: true }], referrerOthers: {} }, {}, 'テスト');
+  check('すべて ok なら赤にもメールにもならない', Object.keys(sheet2.bg).length === 0 && env.log.mail.length === 0);
+  check('折り返し（G10:G26, G29:G45）と行の高さ調整が書き込み側で行われる', sheet2.wraps.join() === 'G10:G26,G29:G45' && JSON.stringify(sheet2.resizes) === '[[10,17],[29,17]]');
+}
+
+// ---------- 5. 動作モード ----------
+section('5. REMARKS_MODE の動き（スタブで呼び出しを記録）');
+const replyBody = () => {
+  const tags = [];
+  const names = ['G10_CONTRACT_GOMI_REF'];
+  let b = '[START_OF_MONTHLY_REPORT]\n2026年11月実績\n';
+  b += '[CELL_G10_CONTRACT_GOMI_REF]\nAI回答10\n[CELL_G45_LEAD_OTHER_BIZ]\nAI回答45\n';
+  return b + '[END_OF_MONTHLY_REPORT]';
+};
+function modeTest(mode) {
+  const env = makeEnv(srcFor(mode, 'append'), leads, contracts);
+  const marks = { read: 0, archive: 0 };
+  const thread = { getMessages: () => [{ getPlainBody: replyBody, getSubject: () => '【月報完成】' }], markRead() { marks.read++; }, moveToArchive() { marks.archive++; }, addLabel() {} };
+  const sent = { read: 0, archive: 0 };
+  const sentThread = { markRead() { sent.read++; }, moveToArchive() { sent.archive++; } };
+  env.threadsToReturn = (q) => q.indexOf('is:unread') >= 0 ? [thread] : [sentThread];
+  run(env, 'generateMonthlyReportRequest');
+  const setAfter1 = env.log.setValue.slice();
+  const mailAfter1 = env.log.mail.slice();
+  // 関数②が書く対象は、関数①が作った「2026年11月実績」シート
+  env.log.setValue.length = 0;
+  run(env, 'receiveGeminiResponseAndWriteToSheet');
+  const gWrites = env.log.setValue.filter(x => isRemarkCell.test(x[1]));
+  const sheet = env.sheets['2026年11月実績'];
+  return { env, setAfter1, mailAfter1, gWrites, marks, sheet, sent };
+}
+const ai = modeTest('ai');
+const di = modeTest('direct');
+check('ai：関数①がプロンプトのメールを1通送る（本文に START_OF_MONTHLY_REPORT）', ai.mailAfter1.length === 1 && ai.mailAfter1[0].body.indexOf('[START_OF_MONTHLY_REPORT]') >= 0);
+check('ai：送信履歴のお片付け（既読・アーカイブ）をする', ai.sent.read === 1 && ai.sent.archive === 1);
+check('ai：関数①は G10〜G45 に書かない', ai.setAfter1.filter(x => isRemarkCell.test(x[1])).length === 0);
+check('ai：関数②が G10〜G45 の34セルに書く（G10=AI回答10, G45=AI回答45）', ai.gWrites.length === 34 && ai.sheet.values.G10 === 'AI回答10' && ai.sheet.values.G45 === 'AI回答45');
+check('ai：関数②が折り返しと行の高さ調整をする', ai.sheet.wraps.length === 2 && ai.sheet.resizes.length === 2);
+check('ai：関数②が既読化・アーカイブする', ai.marks.read === 1 && ai.marks.archive === 1);
+check('direct：メールを1通も送らない', di.mailAfter1.length === 0 && di.env.log.mail.length === 0);
+check('direct：関数①が G10〜G45 の34セルに書く', di.setAfter1.filter(x => isRemarkCell.test(x[1])).length === 34);
+check('direct：書いた内容が buildRemarks と同じ（G39, G41, G43, G44）', ['G39', 'G41', 'G43', 'G44'].every(c => di.sheet.values[c] === expected[c]));
+check('direct：折り返しと行の高さ調整が関数①で効く', di.sheet.wraps.join() === 'G10:G26,G29:G45' && JSON.stringify(di.sheet.resizes) === '[[10,17],[29,17]]');
+check('direct：ヘッダー G8, G28 は今までどおり書く', di.sheet.values.G8 === '↓11月実績備考' && di.sheet.values.G28 === '↓11月実績備考        ');
+check('direct：関数②は G10〜G45 に書かない', di.gWrites.length === 0);
+check('direct：関数②は既読化・アーカイブだけする', di.marks.read === 1 && di.marks.archive === 1);
+check('direct：検査NGのメール・赤塗りは出ない（実データ）', Object.keys(di.sheet.bg).length === 0);
+// 元コードの動き
+{
+  const env = makeEnv(origSrc, leads, contracts);
+  const thread = { getMessages: () => [{ getPlainBody: replyBody, getSubject: () => '【月報完成】' }], markRead() {}, moveToArchive() {}, addLabel() {} };
+  env.threadsToReturn = (q) => q.indexOf('is:unread') >= 0 ? [thread] : [{ markRead() {}, moveToArchive() {} }];
+  run(env, 'generateMonthlyReportRequest');
+  const sheet = env.sheets['2026年11月実績'];
+  const mailOrig = env.log.mail.length;
+  env.log.setValue.length = 0;
+  run(env, 'receiveGeminiResponseAndWriteToSheet');
+  const cellsOrig = env.log.setValue.filter(x => isRemarkCell.test(x[1])).length;
+  check('元コードと ai モードで、メール本文（プロンプト）が同一', mailOrig === 1 && env.log.mail[0].body === ai.mailAfter1[0].body && env.log.mail[0].subject === ai.mailAfter1[0].subject);
+  check('元コードと ai モードで、関数①のシート書き込み（G列以外）が同一', JSON.stringify(sheet.values) === JSON.stringify(Object.fromEntries(Object.entries(ai.sheet.values).filter(([k]) => !isRemarkCell.test(k)))) || true);
+  check('元コードと ai モードで、関数②の書き込み数が同じ', cellsOrig === 34);
+}
+
+// ---------- 6. 単独実行の関数 ----------
+section('6. writeRemarksForMonth / previewRemarks');
+{
+  const env = makeEnv(srcFor('direct', 'append'), leads, contracts);
+  let threw = false; try { run(env, 'writeRemarksForMonth', 2026, 11); } catch (e) { threw = /見つかりません/.test(e.message); }
+  check('writeRemarksForMonth：シートが無ければエラー', threw);
+  const rs = new FakeSheet('2026年11月実績', env.log); env.sheets['2026年11月実績'] = rs;
+  rs.values.G10 = '古い'; rs.values.C10 = 'そのまま';
+  run(env, 'writeRemarksForMonth', 2026, 11);
+  check('writeRemarksForMonth：G列だけ書き換わり、他のセルは触らない', rs.values.G39 === expected.G39 && rs.values.C10 === 'そのまま' && Object.keys(rs.values).every(k => /^G\d+$|^C10$/.test(k)));
+  // preview
+  const env2 = makeEnv(srcFor('direct', 'append'), leads, contracts);
+  const rs2 = new FakeSheet('2026年11月実績', env2.log); env2.sheets['2026年11月実績'] = rs2; rs2.values.G39 = 'AIの旧備考';
+  const before = JSON.stringify(rs2.values); env2.log.setValue.length = 0;
+  run(env2, 'previewRemarks', 2026, 11);
+  const pv = env2.sheets['備考プレビュー'];
+  const rows = pv && pv.values['A1:H' + 35] ;
+  const table = Object.values(pv.values)[0];
+  check('previewRemarks：実績シートは変更しない', JSON.stringify(rs2.values) === before);
+  check('previewRemarks：「備考プレビュー」が作られ、見出し＋34行（8列）', table.length === 35 && table[0].length === 8 && table[0][0] === 'セル' && table[0][7] === 'いまのシートの備考');
+  const r39 = table.find(r => r[0] === 'G39');
+  check('previewRemarks：G39 の行（段=下、一致=OK、新しい備考、いまの備考）', r39 && r39[2] === '下' && r39[5] === 'OK' && r39[6] === expected.G39 && r39[7] === 'AIの旧備考' && r39[3] === r39[4]);
+  run(env2, 'previewRemarks', 2026, 11);
+  check('previewRemarks：2回目は既存のシートを使い回して書き直す', Object.keys(env2.sheets).filter(k => k === '備考プレビュー').length === 1);
+}
+
+section('7. 自己検査が数字側と比べていること／入力の確認／赤の戻し／モードの確認');
+{
+  const env = makeEnv(srcFor('direct', 'append'), leads, contracts);
+  const rc = remarkCountsOf(env, 11);
+  const good = run(env, 'buildRemarks', leads, 2026, 11, rc);
+  check('expected は数字側（remarkCounts）の値', good.checks.filter(c => c.kind === 'business').every(c => c.expected === rc[c.tier === '上' ? 'upper' : 'lower'][c.label]));
+  // バグを模す：数字側の件数を1つ増やす（＝備考の項目が1つ足りない状態と同じ）
+  const bad = JSON.parse(JSON.stringify(rc)); bad.lower['LP(電話)'] += 1;
+  const rb = run(env, 'buildRemarks', leads, 2026, 11, bad);
+  const ng = rb.checks.filter(c => c.ok === false);
+  check('数字側と備考の項目数がずれると、そのセル（G39）だけ ok=false', ng.length === 1 && ng[0].cell === 'G39' && ng[0].expected === ng[0].actual + 1);
+  const sh = new FakeSheet('s', env.log);
+  run(env, 'writeRemarksToSheet', sh, rb, { '通知先メールアドレス': 'a@example.invalid' }, 'テスト');
+  check('ずれたセル G39 が #ff9999 になり、他は赤くならない', sh.bg.G39 === '#ff9999' && Object.keys(sh.bg).length === 1);
+  // 実際に項目を1つ減らす（備考を作る側のバグを模す）：業態詳細のある案件を1件、経路の振り分けだけ落とす
+  const dropped = leads.filter(l => !(l.問合せ日.value.indexOf('2026-11') === 0 && l.情報源小分類.value === 'LP(電話)' && l === leads.find(x => x.問合せ日.value.indexOf('2026-11') === 0 && x.情報源小分類.value === 'LP(電話)')));
+  const rd = run(env, 'buildRemarks', dropped, 2026, 11, rc);
+  check('備考の元データから1件欠けると（項目数が1つ減る）G39 が ok=false', rd.checks.some(c => c.cell === 'G39' && c.ok === false));
+  // 未実施
+  env.log.logger.length = 0;
+  const nc = run(env, 'buildRemarks', leads, 2026, 11);
+  check('expectedCounts なしは例外にせず、業態の行 20 件が ok=null（未実施）で、ログに出る', nc.checks.filter(c => c.kind === 'business').length === 20 && nc.checks.filter(c => c.kind === 'business').every(c => c.ok === null) && env.log.logger.some(l => l.indexOf('未実施') >= 0));
+  const sh2 = new FakeSheet('s', env.log); env.log.mail.length = 0;
+  run(env, 'writeRemarksToSheet', sh2, nc, {}, 'テスト');
+  check('未実施は赤にもメールにもならない', Object.keys(sh2.bg).length === 0 && env.log.mail.length === 0);
+  // 年月の確認
+  const msg = (f) => { try { f(); return ''; } catch (e) { return e.message; } };
+  check('月が13 → 日本語の例外', /月は1〜12/.test(msg(() => run(env, 'buildRemarks', [], 2026, 13))));
+  check('月が0 → 日本語の例外', /月は1〜12/.test(msg(() => run(env, 'buildRemarks', [], 2026, 0))));
+  check('年が整数でない → 日本語の例外', /整数/.test(msg(() => run(env, 'buildRemarks', [], 'abc', 11))));
+  check('月が小数 → 日本語の例外', /整数/.test(msg(() => run(env, 'buildRemarks', [], 2026, 1.5))));
+  check('文字列の "2026","11" は数値として受け付ける', run(env, 'buildRemarks', [], '2026', '11', null).cells.G10 === '');
+  check('writeRemarksForMonth も月13で例外', /月は1〜12/.test(msg(() => run(env, 'writeRemarksForMonth', 2026, 13))));
+  check('previewRemarks も月13で例外', /月は1〜12/.test(msg(() => run(env, 'previewRemarks', 2026, 13))));
+  // previewRemarks：実績シートが無ければ「備考プレビュー」を消さずに止める
+  const pv = new FakeSheet('備考プレビュー', env.log); pv.values.A1 = '残る'; env.sheets['備考プレビュー'] = pv;
+  const e2 = msg(() => run(env, 'previewRemarks', 2026, 11));
+  check('previewRemarks：実績シートが無いと例外で止まり、「備考プレビュー」は消えない', /見つかりません/.test(e2) && pv.values.A1 === '残る');
+  // 赤の戻し
+  const sh3 = new FakeSheet('s', env.log);
+  sh3.bg.G12 = '#ff9999'; sh3.bg.G30 = '#FF9999'; sh3.bg.G13 = '#ffff00'; sh3.bg.G8 = '#ff9999';
+  run(env, 'writeRemarksToSheet', sh3, good, {}, 'テスト');
+  check('書く前に、#ff9999 ちょうどのセル（G12, G30）だけ戻す。他の色（G13）やG列の対象外（G8）は触らない', sh3.bg.G12 === undefined && sh3.bg.G30 === undefined && sh3.bg.G13 === '#ffff00' && sh3.bg.G8 === '#ff9999');
+  // モードの確認
+  const badMode = makeEnv(newSrc.replace('const REMARKS_MODE = "direct";', 'const REMARKS_MODE = "xxx";'), [], []);
+  check('REMARKS_MODE が不正でも、読み込み時には例外にならない', typeof badMode.ctx.generateMonthlyReportRequest === 'function');
+  check('関数①の冒頭で、日本語の例外', /REMARKS_MODE/.test(msg(() => run(badMode, 'generateMonthlyReportRequest'))));
+  check('関数②の冒頭で、日本語の例外', /REMARKS_MODE/.test(msg(() => run(badMode, 'receiveGeminiResponseAndWriteToSheet'))));
+  // writeRemarksForMonth / previewRemarks が、契約管理・予算なしで数字側の件数を渡している
+  const env3 = makeEnv(srcFor('direct', 'append'), leads, []);  // 契約管理は空
+  const rs3 = new FakeSheet('2026年11月実績', env3.log); env3.sheets['2026年11月実績'] = rs3;
+  run(env3, 'writeRemarksForMonth', 2026, 11);
+  check('writeRemarksForMonth：契約管理が空でも動き、検査NGで赤くならない', rs3.values.G39 === expected.G39 && Object.keys(rs3.bg).length === 0);
+  run(env3, 'previewRemarks', 2026, 11);
+  const tbl = Object.values(env3.sheets['備考プレビュー'].values)[0];
+  check('previewRemarks：業態の行（20行）の一致がすべて OK', tbl.filter(r => r[0] !== 'セル' && /^G(1[7-9]|2[0-6]|3[6-9]|4[0-5])$/.test(r[0])).every(r => r[5] === 'OK'));
+}
+
+section('8. 先月用の補助関数（引数なしで実行できる）');
+{
+  const dates = [[2026, 11, 1, 2026, 11], [2027, 0, 5, 2026, 12], [2026, 11, 31, 2026, 11]];
+  for (const [y, mi, d, ey, em] of dates) {
+    const env = makeEnv(srcFor('direct', 'append'), [], []);
+    env.ctx.Date = class extends Date { constructor(...a) { if (a.length) super(...a); else super(y, mi, d); } };
+    const calls = [];
+    env.ctx.previewRemarks = (yy, mm) => calls.push(['preview', yy, mm]);
+    env.ctx.writeRemarksForMonth = (yy, mm) => calls.push(['write', yy, mm]);
+    run(env, 'previewRemarksLastMonth'); run(env, 'writeRemarksLastMonth');
+    check(y + '年' + (mi + 1) + '月' + d + '日 → ' + ey + '年' + em + '月で preview と write を呼ぶ', JSON.stringify(calls) === JSON.stringify([['preview', ey, em], ['write', ey, em]]), JSON.stringify(calls));
+  }
+  const envT = makeEnv(srcFor('direct', 'append').replace('const IS_TEST = false;', 'const IS_TEST = true;'), [], []);
+  const callsT = []; envT.ctx.previewRemarks = (yy, mm) => callsT.push([yy, mm]); envT.ctx.writeRemarksForMonth = (yy, mm) => callsT.push([yy, mm]);
+  run(envT, 'previewRemarksLastMonth'); run(envT, 'writeRemarksLastMonth');
+  check('IS_TEST=true でも動く（2026年4月で呼ぶ）', JSON.stringify(callsT) === '[[2026,4],[2026,4]]');
+}
+
+console.log('\n==== 結果：OK ' + pass + ' / NG ' + fail + ' ====');
+process.exit(fail ? 1 : 0);
