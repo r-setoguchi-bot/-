@@ -1,0 +1,286 @@
+// ===== 年末年始の回収日程の「確定のお知らせ」メール =====
+// 店舗別シート（運用のスプレッドシート）の最終の値（手入力の上書きを含む）をもとに、お客様に、確定した回収日を、表で知らせる。
+// 送信元は、案内メールと同じ（Microsoft Graph、MS_MAIL_SENDER）。HTML（表）とテキストの両方を作り、HTML で送る。
+// 宛先は「リスト」のメールアドレス（案内メールを送ったアドレス）。同じアドレスのお客様は、1通にまとめる。
+//
+// 使い方:
+//   1. listConfirmMailTargets を実行 → 「確定連絡 対象一覧」シートに、宛先ごとの内容と「要確認」を書き出す（お客様には送らない）
+//      ・「要確認」が空の行は、「送信」列に ○ が入る。要確認の行は、確認して、送ってよければ ○ を手で入れる
+//      ・シートの値を直したあとは、もう一度実行すれば作り直せる（送信済みの宛先は、送信記録で二重送信を防ぐ）
+//   2. sendTestConfirmMails を実行 → 先頭の数件分を、INVITE_TEST_TO のアドレスだけに送る（文面と表を確認する）
+//   3. スクリプトプロパティ CONFIRM_MAIL_MODE に on を入れて、startConfirmMails を実行（時間切れで残ったら、もう一度実行）
+//      「送信」列が ○ の行だけ送る。1通ごとに「確定連絡 送信記録」シートに記録して、同じ宛先には二重に送らない
+//   4. 送り終わったら、CONFIRM_MAIL_MODE を削除する
+
+const CONF_OPS_SPREADSHEET_ID = "1Vmk9QL4rHjSWZZr4I-mXX0vGPdfbDf2kMLOQmCvo3kU";      // 運用のスプレッドシート（店舗別・手入力データ）
+const CONF_VENDOR_SPREADSHEET_ID = "1u0pI_y7vJmWJEh0EWXRkdh76CRpKUaVfkWo7u1uuo6c";   // 【業者連絡用】（送付先一覧）
+const CONF_STORE_SHEET_NAME = "店舗別(顧客からの回答入力)";
+const CONF_HAND_SHEET_NAME = "手入力データ";
+const CONF_VENDOR_LIST_SHEET_NAME = "送付先一覧";
+const CONF_TARGET_SHEET_NAME = "確定連絡 対象一覧";
+const CONF_LOG_SHEET_NAME = "確定連絡 送信記録";
+const CONF_MODE_PROPERTY = "CONFIRM_MAIL_MODE";
+const CONF_TIME_LIMIT_MS = 4.5 * 60 * 1000;
+const CONF_TEST_COUNT = 3;
+
+const CONF_SUBJECT = "【株式会社クリメン】年末年始（12/30〜1/3）特別回収の日程確定のお知らせ";
+const CONF_PERIOD_TEXT = "2026年12月30日(水)から2027年1月3日(日)";
+
+// 店舗別シートの列（0始まり）
+const CONF_S = { no: 7, name: 8, company: 9, vendor: 12, note: 26, d1230: 29, d1231: 30, d0102: 32, d0103: 33, d0104: 34, mailOrPost: 43, pref: 45, bldg: 46, email: 47 };
+// 手入力データの列（0始まり）
+const CONF_H = { no: 7, name: 8, receivedAt: 15, method: 16, receiver: 17, note: 26 };
+// 回答集計の列（0始まり）
+const CONF_A = { name: 0, d1230: 3, d1231: 4, d0102: 6, d0103: 7, d1229: 20, d0104: 21 };
+
+const CONF_LOG_HEADER = ["宛先", "契約者", "対象店舗", "結果", "日時"];
+const CONF_TARGET_HEADER = ["宛先", "契約者", "店舗数", "特別回収ありの店舗数", "店舗", "業者と依頼書の状況", "要確認", "送信", "内容（JSON・編集しない）"];
+
+function confNorm_(text) { return String(text || "").normalize("NFKC").replace(/\s/g, ""); }
+function confVendorKey_(text) { return confNorm_(text).replace(/株式会社|有限会社|合同会社|【追加分】/g, ""); }
+
+// 店舗1件の回収日（日付順）。cell は ○ か ×。fee は ○ の日の料金
+function confStoreDays_(storeRow, listRow, answerRow) {
+  const v = storeRow[CONF_S.vendor];
+  const baseFee = FORM_VENDOR_FEES[v] || FORM_DEFAULT_FEE;
+  const flags = [];
+  const days = [
+    { key: 1230, label: "12月30日(水)", cell: storeRow[CONF_S.d1230] },
+    { key: 1231, label: "12月31日(木)", cell: storeRow[CONF_S.d1231] },
+    { key: 1301, label: "1月1日(金)", cell: "×" },
+    { key: 1302, label: "1月2日(土)", cell: storeRow[CONF_S.d0102] },
+    { key: 1303, label: "1月3日(日)", cell: storeRow[CONF_S.d0103] }
+  ].map(d => ({ key: d.key, label: d.label, cell: d.cell === "○" ? "○" : "×", fee: baseFee }));
+
+  // 光栄和の 12/29（「リスト」の S列が ○ の店舗。回答は「回答集計」の 12月29日(火)）
+  if (v.indexOf("光栄和") !== -1 && listRow && listRow[EXTRA_DATE_COLS[0]] === "○") {
+    const a = answerRow ? answerRow[CONF_A.d1229] : "";
+    if (a === "○" || a === "×") days.push({ key: 1229, label: "12月29日(火)", cell: a, fee: (EXTRA_DATE_VENDOR_FEES["12月29日(火)"] || {})["光栄和"] || baseFee });
+    else flags.push(`12/29が未回答（${storeRow[CONF_S.name]}）`);
+  }
+  // イーブライト：備考の「28、29日」の取り決め
+  if (v.indexOf("イーブライト") !== -1 && /28.?29日/.test(String(storeRow[CONF_S.note]).normalize("NFKC"))) {
+    days.push({ key: 1228, label: "12月28日(月)", cell: "○", fee: "要確認" }, { key: 1229, label: "12月29日(火)", cell: "○", fee: "要確認" });
+    flags.push(`12/28・12/29のお客様の料金が未定（${storeRow[CONF_S.name]}）`);
+  }
+  // 野口興業の 1/4（店舗別の 1/4 の値。フォームの回答と違えば、要確認）
+  if (v.indexOf("野口興業") !== -1) {
+    const s = storeRow[CONF_S.d0104];
+    if (s === "○" || s === "×") days.push({ key: 1304, label: "1月4日(月)", cell: s, fee: baseFee });
+    else flags.push(`1/4が未回答（${storeRow[CONF_S.name]}）`);
+    const a = answerRow ? answerRow[CONF_A.d0104] : "";
+    if ((a === "○" || a === "×") && (s === "○" || s === "×") && a !== s) flags.push(`1/4がフォームの回答（${a}）と違う（${storeRow[CONF_S.name]}）`);
+  }
+  days.sort((x, y) => x.key - y.key);
+  return { days: days, flags: flags };
+}
+
+// 1. 対象を作って、「確定連絡 対象一覧」に書き出す
+function listConfirmMailTargets() {
+  const ss = invGetSpreadsheet();
+  const ops = SpreadsheetApp.openById(CONF_OPS_SPREADSHEET_ID);
+  const stores = ops.getSheetByName(CONF_STORE_SHEET_NAME).getDataRange().getDisplayValues();
+  const hand = ops.getSheetByName(CONF_HAND_SHEET_NAME).getDataRange().getDisplayValues();
+  const list = ss.getSheetByName(INV_LIST_SHEET_NAME).getDataRange().getDisplayValues();
+  const answers = ss.getSheetByName(RESP_OUTPUT_SHEET_NAME).getDataRange().getDisplayValues();
+  const vendorList = SpreadsheetApp.openById(CONF_VENDOR_SPREADSHEET_ID).getSheetByName(CONF_VENDOR_LIST_SHEET_NAME).getDataRange().getDisplayValues();
+
+  // 業者ごとの、依頼書の送信状況（【追加分】は、別に持つ）
+  const vendorStatus = {}, addStatus = {};
+  vendorList.slice(1).forEach(r => {
+    if (!r[1]) return;
+    const target = String(r[1]).indexOf("【追加分】") === 0 ? addStatus : vendorStatus;
+    target[confVendorKey_(r[1])] = r[4] === "送信済" ? "送付済" : "未送付";
+  });
+  const listByName = {};
+  list.slice(1).forEach(r => { if (r[0]) (listByName[confNorm_(r[0])] = listByName[confNorm_(r[0])] || []).push(r); });
+  const answerByName = {};
+  answers.slice(1).forEach(r => { if (r[0]) answerByName[confNorm_(r[0])] = r; });
+  const handByKey = {};   // 契約番号＋店名（12月新規は、契約番号が「新規」のため）
+  hand.forEach(r => { if (r[CONF_H.no]) handByKey[r[CONF_H.no] + confNorm_(r[CONF_H.name])] = r; });
+  const individual = EXTRA_DATE_EXCLUDE_CUSTOMERS.map(confNorm_);
+
+  const groups = {}, order = [];
+  stores.slice(2).forEach(s => {
+    if (!s[CONF_S.no] || !s[CONF_S.name]) return;
+    const name = s[CONF_S.name], vendor = s[CONF_S.vendor];
+    const hits = listByName[confNorm_(name)] || [];
+    const sameVendor = hits.filter(r => confVendorKey_(r[2]) === confVendorKey_(vendor));
+    const listRow = (sameVendor.length ? sameVendor : hits).length === 1 ? (sameVendor.length ? sameVendor : hits)[0] : null;
+    const answerRow = answerByName[confNorm_(name)] || null;
+    const handRow = handByKey[s[CONF_S.no] + confNorm_(name)] || [];
+    const flags = [];
+
+    let email = listRow ? String(listRow[1] || "").trim() : "";
+    if (!email && s[CONF_S.mailOrPost] === "メール") email = String(s[CONF_S.email] || "").trim();
+    const customer = (listRow && listRow[16]) || s[CONF_S.company] || "";
+    const address = (listRow && listRow[17]) || `${s[CONF_S.pref]} ${s[CONF_S.bldg]}`.trim();
+
+    const built = confStoreDays_(s, listRow, answerRow);
+    built.flags.forEach(f => flags.push(f));
+
+    // 依頼書の状況（12月新規の店舗は【追加分】を見る）
+    const vk = confVendorKey_(vendor);
+    let status = vendorStatus[vk] || "依頼書なし";
+    if (s[CONF_S.no] === "新規" && addStatus[vk]) status = addStatus[vk];
+    if (status !== "送付済" && built.days.some(d => d.cell === "○")) flags.push(`業者への依頼が${status}（${vendor}）`);
+
+    // フォームの回答と違うのに、手入力データに受領の記録も備考もない
+    if (answerRow) {
+      const pairs = [["12/30", CONF_S.d1230, CONF_A.d1230], ["12/31", CONF_S.d1231, CONF_A.d1231], ["1/2", CONF_S.d0102, CONF_A.d0102], ["1/3", CONF_S.d0103, CONF_A.d0103]];
+      const noRecord = !handRow[CONF_H.receivedAt] && !handRow[CONF_H.method] && !handRow[CONF_H.receiver] && !handRow[CONF_H.note];
+      pairs.forEach(p => {
+        const a = answerRow[p[2]], x = s[p[1]];
+        if ((a === "○" || a === "×") && (x === "○" || x === "×") && a !== x && noRecord) flags.push(`${p[0]}がフォームの回答（${a}）と違い、変更の記録がない（${name}）`);
+      });
+    }
+
+    const key = email ? email.toLowerCase() : `（宛先なし）${s[CONF_S.no]}${name}`;
+    if (!groups[key]) { groups[key] = { email: email, customer: customer, stores: [], flags: [], vendors: {} }; order.push(key); }
+    const g = groups[key];
+    g.stores.push({ name: name, address: address, days: built.days });
+    flags.forEach(f => g.flags.push(f));
+    g.vendors[`${vendor}:${status}`] = true;
+    if (!email) g.flags.push("メールアドレスなし");
+    if (individual.some(c => confNorm_(customer).indexOf(c) !== -1)) g.flags.push("個別対応のお客様");
+  });
+
+  const rows = order.map(key => {
+    const g = groups[key];
+    const flags = g.flags.filter((f, i) => g.flags.indexOf(f) === i);
+    const special = g.stores.filter(st => st.days.some(d => d.cell === "○")).length;
+    const payload = JSON.stringify({ customer: g.customer, stores: g.stores });
+    return [g.email, g.customer, g.stores.length, special, g.stores.map(st => st.name).join("\n"), Object.keys(g.vendors).join("\n"), flags.join("\n"), flags.length ? "" : "○", payload];
+  });
+  rows.sort((a, b) => (a[6] === "") - (b[6] === "") || String(a[1]).localeCompare(String(b[1]), "ja"));
+
+  let out = ss.getSheetByName(CONF_TARGET_SHEET_NAME);
+  if (!out) out = ss.insertSheet(CONF_TARGET_SHEET_NAME);
+  out.clear();
+  out.getRange(1, 1, 1, CONF_TARGET_HEADER.length).setValues([CONF_TARGET_HEADER]);
+  if (rows.length) out.getRange(2, 1, rows.length, CONF_TARGET_HEADER.length).setValues(rows);
+  const flagged = rows.filter(r => r[6]).length;
+  console.log(`確定連絡の対象: ${rows.length} 通（店舗 ${rows.reduce((n, r) => n + r[2], 0)} 件）。要確認 ${flagged} 通、すぐ送れる ${rows.length - flagged} 通。「${CONF_TARGET_SHEET_NAME}」シートに書き出しました（お客様には送っていません）。`);
+}
+
+function confTargets_() {
+  const sheet = invGetSpreadsheet().getSheetByName(CONF_TARGET_SHEET_NAME);
+  if (!sheet || sheet.getLastRow() < 2) throw new Error(`先に listConfirmMailTargets を実行して、「${CONF_TARGET_SHEET_NAME}」を作ってください。`);
+  return sheet.getRange(2, 1, sheet.getLastRow() - 1, CONF_TARGET_HEADER.length).getDisplayValues()
+    .map(r => ({ email: String(r[0] || "").trim(), customer: r[1], storeNames: String(r[4]).split("\n"), send: r[7] === "○", data: JSON.parse(r[8]) }));
+}
+
+// 宛先1件分の、件名・テキスト・HTML を作る
+function confBuildMail_(target) {
+  const esc = text => String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const feeText = days => {
+    const fees = [];
+    days.filter(d => d.cell === "○").forEach(d => {
+      let f = fees.filter(x => x.fee === d.fee)[0];
+      if (!f) { f = { fee: d.fee, labels: [] }; fees.push(f); }
+      f.labels.push(d.label);
+    });
+    if (fees.length === 0) return "特別回収はございません";
+    if (fees.length === 1) return `特別回収料金：${fees[0].fee}／1日`;
+    return "特別回収料金：" + fees.map(f => `${f.labels.join("・")} ${f.fee}`).join("、") + "（1日あたり）";
+  };
+  const customer = target.data.customer;
+  const stores = target.data.stores;
+  const notice = "【ご注意】回収は、各回収日の当日の早朝から午前中に伺います。";
+
+  const lines = ["ご担当者 様", "", "平素より大変お世話になっております。株式会社クリメンです。",
+    "年末年始の特別回収につきまして、回収日程が下記のとおり確定しましたので、お知らせいたします。", ""];
+  if (customer) lines.push(`■ご契約者：${customer}`);
+  lines.push(`■特別回収期間：${CONF_PERIOD_TEXT}`, "■回収対象：可燃ごみのみ", "", "【店舗ごとの確定した回収日】", "○＝回収に伺います ／ ×＝回収はありません", "", notice);
+  stores.forEach(st => {
+    lines.push("", `▼${st.name}`);
+    if (st.address) lines.push(`  ご住所：${st.address}`);
+    st.days.forEach(d => lines.push(`  ${d.label}　${d.cell}`));
+    lines.push(`  ${feeText(st.days)}`);
+  });
+  lines.push("", "※上記の「○」の日以外は、年末年始期間中の回収はございません。年明けは、通常の回収曜日から再開いたします。",
+    "※収集業者の都合などにより、回収日や料金を変更せざるを得ない場合は、改めてご連絡いたします。", "",
+    "本年も大変お世話になりました。来年もどうぞよろしくお願いいたします。", "", INV_SENDER_NAME);
+
+  const cs = "border:1px solid #999;padding:6px 14px;text-align:center;";
+  const h = ['<div style="font-family:sans-serif;font-size:14px;line-height:1.7;color:#222;">', "<p>ご担当者 様</p>",
+    "<p>平素より大変お世話になっております。株式会社クリメンです。<br>年末年始の特別回収につきまして、回収日程が下記のとおり確定しましたので、お知らせいたします。</p>",
+    `<p>${customer ? `■ご契約者：${esc(customer)}<br>` : ""}■特別回収期間：${esc(CONF_PERIOD_TEXT)}<br>■回収対象：可燃ごみのみ</p>`,
+    "<p><b>【店舗ごとの確定した回収日】</b><br>○＝回収に伺います　／　×＝回収はありません</p>",
+    '<p style="margin:8px 0 12px;padding:10px 14px;border:2px solid #c62828;background:#fdecea;color:#c62828;font-size:16px;font-weight:bold;">【ご注意】回収は、各回収日の当日の<u>早朝から午前中</u>に伺います。</p>'];
+  stores.forEach(st => {
+    h.push(`<p style="margin:16px 0 4px;"><b>▼${esc(st.name)}</b>${st.address ? `<br><span style="font-size:13px;">ご住所：${esc(st.address)}</span>` : ""}</p>`);
+    h.push('<table style="border-collapse:collapse;">');
+    h.push("<tr>" + st.days.map(d => `<th style="${cs}background:#eee;">${esc(d.label)}</th>`).join("") + "</tr>");
+    h.push("<tr>" + st.days.map(d => `<td style="${cs}${d.cell === "○" ? "font-size:18px;font-weight:bold;color:#1a7f37;" : "font-size:18px;color:#666;"}">${d.cell}</td>`).join("") + "</tr>");
+    h.push("</table>");
+    h.push(`<p style="margin:4px 0 0;font-size:13px;">${esc(feeText(st.days))}</p>`);
+  });
+  h.push('<p style="margin-top:20px;">※上記の「○」の日以外は、年末年始期間中の回収はございません。年明けは、通常の回収曜日から再開いたします。<br>※収集業者の都合などにより、回収日や料金を変更せざるを得ない場合は、改めてご連絡いたします。</p>');
+  h.push(`<p>本年も大変お世話になりました。来年もどうぞよろしくお願いいたします。</p><p>${esc(INV_SENDER_NAME)}</p></div>`);
+  return { subject: CONF_SUBJECT, body: lines.join("\n"), htmlBody: h.join("") };
+}
+
+// 2. テスト送信：特別回収ありの宛先を数件と、なしの宛先を1件、INVITE_TEST_TO だけに送る（お客様には送らない。記録にも残さない）
+function sendTestConfirmMails() {
+  const testTo = String(PropertiesService.getScriptProperties().getProperty(INV_TEST_TO_PROPERTY) || "").trim();
+  if (!testTo) throw new Error(`スクリプトプロパティ ${INV_TEST_TO_PROPERTY} にテスト用のメールアドレスを設定してください。`);
+  const targets = confTargets_().filter(t => t.email);
+  const withSpecial = targets.filter(t => t.data.stores.some(st => st.days.some(d => d.cell === "○")));
+  const multi = withSpecial.filter(t => t.data.stores.length > 1).slice(0, 1);
+  const picks = multi.concat(withSpecial.filter(t => multi.indexOf(t) === -1).slice(0, CONF_TEST_COUNT - 1 - multi.length))
+    .concat(targets.filter(t => !t.data.stores.some(st => st.days.some(d => d.cell === "○"))).slice(0, 1));
+  picks.forEach(t => {
+    const m = confBuildMail_(t);
+    respGraphSend_({ to: testTo, subject: "【テスト】" + m.subject,
+      body: `（テスト送信です。本来の宛先: ${t.email}）\n\n` + m.body,
+      htmlBody: `<p style="color:#888;">（テスト送信です。本来の宛先: ${t.email}）</p>` + m.htmlBody });
+    Utilities.sleep(INV_GRAPH_INTERVAL_MS);
+  });
+  console.log(`テストメールを ${testTo} に ${picks.length} 通送りました（本来の宛先: ${picks.map(t => t.email).join("、")}）。`);
+}
+
+// 3. 本番の送信（「送信」列が ○ の宛先だけ）
+function startConfirmMails() {
+  const props = PropertiesService.getScriptProperties();
+  if (String(props.getProperty(CONF_MODE_PROPERTY) || "").trim().toLowerCase() !== "on") {
+    console.log(`スクリプトプロパティ ${CONF_MODE_PROPERTY} が on ではないため、送信しません。`);
+    return;
+  }
+  const lock = LockService.getUserLock();
+  if (!lock.tryLock(10 * 1000)) { console.log("別の処理が動いているためスキップしました。少し待って、もう一度実行してください。"); return; }
+  const startTime = Date.now();
+  let sentCount = 0, failedCount = 0, remaining = 0;
+  try {
+    const ss = invGetSpreadsheet();
+    let logSheet = ss.getSheetByName(CONF_LOG_SHEET_NAME);
+    if (!logSheet) { logSheet = ss.insertSheet(CONF_LOG_SHEET_NAME); logSheet.appendRow(CONF_LOG_HEADER); }
+    const logged = new Set();
+    if (logSheet.getLastRow() > 1) logSheet.getRange(2, 1, logSheet.getLastRow() - 1, 4).getDisplayValues()
+      .forEach(r => { if (r[3] === INV_RESULT_SENT) logged.add(r[0].toLowerCase()); });
+    const targets = confTargets_().filter(t => t.send && t.email && !logged.has(t.email.toLowerCase()));
+    for (let n = 0; n < targets.length; n++) {
+      if (Date.now() - startTime > CONF_TIME_LIMIT_MS) { remaining = targets.length - n; break; }
+      const t = targets[n];
+      let result = INV_RESULT_SENT;
+      if (!/^[^@\s,]+@[^@\s,]+\.[^@\s,]+$/.test(t.email)) {
+        console.error(`宛先が正しくありません: ${t.email}`);
+        result = INV_RESULT_FAILED;
+      } else {
+        try {
+          const m = confBuildMail_(t);
+          respGraphSend_({ to: t.email, subject: m.subject, body: m.body, htmlBody: m.htmlBody });
+        } catch (e) {
+          console.error(`メールを送れませんでした: ${t.email} / ${e}`);
+          result = INV_RESULT_FAILED;
+        }
+      }
+      logSheet.appendRow([t.email, t.customer, t.storeNames.join("・"), result, invFormatNow()]);
+      SpreadsheetApp.flush();
+      if (result === INV_RESULT_SENT) { sentCount++; Utilities.sleep(INV_GRAPH_INTERVAL_MS); } else { failedCount++; }
+    }
+    console.log(`今回 ${sentCount} 通送信（失敗 ${failedCount} 件）。` + (remaining > 0 ? `残り ${remaining} 件は、もう一度 startConfirmMails を実行してください。` : "「送信」が ○ の宛先は、すべて完了しました。") + `記録は「${CONF_LOG_SHEET_NAME}」シートにあります。`);
+  } finally {
+    try { lock.releaseLock(); } catch (e) { /* 影響なし */ }
+  }
+}
