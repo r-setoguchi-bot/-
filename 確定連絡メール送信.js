@@ -65,6 +65,22 @@ const CONF_A = { name: 0, d1230: 3, d1231: 4, d0102: 6, d0103: 7, d1229: 20, d01
 const CONF_LOG_HEADER = ["宛先", "契約者", "対象店舗", "結果", "日時"];
 const CONF_TARGET_HEADER = ["宛先", "契約者", "店舗数", "特別回収ありの店舗数", "店舗", "業者と依頼書の状況", "要確認", "送信", "内容（JSON・編集しない）"];
 
+// kintone の契約管理から、店舗名 → 送信先アドレス（12月新規で、シートにまだアドレスがない店舗用）。kintoneリスト作成.js の関数を使う
+function confKintoneEmails_() {
+  const config = klistGetKintoneConfig();
+  const codes = klistResolveFieldCodes(config);
+  const byName = {};
+  klistFetchRecords(config, codes).forEach(rec => {
+    const name = confNorm_(klistValue(rec, codes.storeName));
+    if (!name) return;
+    const picked = klistPickEmail(codes.emails.map(e => ({ label: e.label, raw: klistValue(rec, e.code) })));
+    if (!picked.email) return;
+    const active = klistValue(rec, codes.contractType) === KLIST_TARGET_CONTRACT_TYPE;
+    if (!byName[name] || (active && !byName[name].active)) byName[name] = { email: picked.email, active: active };
+  });
+  return byName;
+}
+
 function confNorm_(text) { return String(text || "").normalize("NFKC").replace(/\s/g, ""); }
 function confVendorKey_(text) { return confNorm_(text).replace(/株式会社|有限会社|合同会社|【追加[^】]*】/g, ""); }
 
@@ -134,6 +150,16 @@ function listConfirmMailTargets() {
   list.slice(1).forEach(r => addCustomerEmail(listEmailsByCustomer, r[16], r[1]));
   stores.slice(2).forEach(s => { if (s[CONF_S.mailOrPost] === "メール") addCustomerEmail(storeEmailsByCustomer, s[CONF_S.company], s[CONF_S.email]); });
 
+  let kintoneEmails = null;   // 必要になったときだけ取る
+  const kintoneEmail = name => {
+    if (kintoneEmails === null) {
+      try { kintoneEmails = confKintoneEmails_(); }
+      catch (e) { console.warn(`kintone からアドレスを取れませんでした（シートのアドレスだけで進めます）: ${e}`); kintoneEmails = {}; }
+    }
+    const hit = kintoneEmails[confNorm_(name)];
+    return hit ? hit.email : "";
+  };
+
   const groups = {}, order = [];
   stores.slice(2).forEach((s, idx) => {
     if (!s[CONF_S.no] || !s[CONF_S.name]) return;
@@ -154,6 +180,7 @@ function listConfirmMailTargets() {
     }
     if (!email && !flags.length && s[CONF_S.mailOrPost] === "メール") email = clean(s[CONF_S.email]);
     const customer = (listRow && listRow[16]) || s[CONF_S.company] || "";
+    if (!email && !flags.length && s[CONF_S.no] === "新規") email = kintoneEmail(name);   // 契約管理に登録済みなら、そのアドレス
     if (!email && s[CONF_S.no] === "新規") {
       const c = confNorm_(customer);
       let found = Object.values(listEmailsByCustomer[c] || {});
