@@ -27,6 +27,17 @@ const CONF_TIME_LIMIT_MS = 4.5 * 60 * 1000;
 const CONF_TEST_COUNT = 3;
 // この業者の店舗を含む宛先は、いったん送らない（要確認に「保留」と出る）
 const CONF_HOLD_VENDORS = ["野口興業"];
+// 個別に連絡するお客様（契約者名の一部。要確認に「個別対応」と出る）
+const CONF_INDIVIDUAL_CUSTOMERS = ["鶏ヤロー", "ＤｉｎｅＶｉｔａ", "ダイニングイノベーション"];
+// 送らない店舗（郵送のお客様など。対象一覧にも出さない）
+const CONF_SKIP_STORES = ["元祖豚丼屋ＴＯＮＴＯＮ 足立店", "そば うどん大谷"];
+// 店舗ごとの送信先アドレスの指定（リストで名前が合わない店舗など）。「最終送付先アドレス変更店舗」タブの次に優先
+const CONF_EMAIL_OVERRIDES = {
+  "ＤＡＭＤＥＥ ＴＯＫＹＯ ＨＡＩＲ ＬＯＵＮＧＥ 船橋店": "damdeebackoffice@gmail.com",   // 他のDAMDEEの店舗と同じ宛先
+  "楊國福 高円寺店": "yangguofu0775@gmail.com"   // kintone のアドレス
+};
+// イーブライトの 12/28・12/29 の料金
+const CONF_EBRIGHT_EXTRA_FEE = "3,000円";
 
 const CONF_SUBJECT = "【株式会社クリメン】年末年始（12/30〜1/3）特別回収の日程確定のお知らせ";
 const CONF_PERIOD_TEXT = "2026年12月30日(水)から2027年1月3日(日)";
@@ -71,8 +82,7 @@ function confStoreDays_(tabRow) {
     let fee = baseFee;
     if (d.key === 1229 && v.indexOf("光栄和") !== -1) fee = (EXTRA_DATE_VENDOR_FEES["12月29日(火)"] || {})["光栄和"] || baseFee;
     if ((d.key === 1228 || d.key === 1229) && v.indexOf("イーブライト") !== -1) {
-      fee = "要確認";
-      if (cell === "○") flags.push(`${d.short}の料金が未定（${name}）`);
+      fee = CONF_EBRIGHT_EXTRA_FEE;
     }
     days.push({ key: d.key, label: d.label, cell: cell, fee: fee });
   });
@@ -108,21 +118,26 @@ function listConfirmMailTargets() {
   });
   const listByName = {};
   list.slice(1).forEach(r => { if (r[0]) (listByName[confNorm_(r[0])] = listByName[confNorm_(r[0])] || []).push(r); });
-  const individual = EXTRA_DATE_EXCLUDE_CUSTOMERS.map(confNorm_);
+  const individual = CONF_INDIVIDUAL_CUSTOMERS.map(confNorm_);
+  const skip = CONF_SKIP_STORES.map(confNorm_);
+  const overrides = {};
+  Object.keys(CONF_EMAIL_OVERRIDES).forEach(k => { overrides[confNorm_(k)] = CONF_EMAIL_OVERRIDES[k]; });
   const clean = v => /^#N\/A$|^#REF!$/.test(String(v).trim()) ? "" : String(v || "").trim();
   // 契約番号のある店舗の名前（12月新規の行と同じ店舗が、契約番号つきでもう1行ある場合は、新規の行を使わない）
   const numberedNames = {};
   stores.slice(2).forEach(s => { if (s[CONF_S.no] && s[CONF_S.no] !== "新規") numberedNames[confNorm_(s[CONF_S.name])] = true; });
   // 契約者ごとのアドレス（12月新規でアドレスが取れないとき、同じ契約者のアドレスが1つだけなら使う）
-  const emailsByCustomer = {};
-  const addCustomerEmail = (c, e) => { c = confNorm_(c); e = clean(e); if (!c || !/@/.test(e) || /dummy@/.test(e)) return; (emailsByCustomer[c] = emailsByCustomer[c] || {})[e.toLowerCase()] = e; };
-  list.slice(1).forEach(r => addCustomerEmail(r[16], r[1]));
-  stores.slice(2).forEach(s => { if (s[CONF_S.mailOrPost] === "メール") addCustomerEmail(s[CONF_S.company], s[CONF_S.email]); });
+  // 案内メールを送ったリストのアドレスを優先し、リストにないときだけ店舗別シートのアドレスを見る
+  const listEmailsByCustomer = {}, storeEmailsByCustomer = {};
+  const addCustomerEmail = (map, c, e) => { c = confNorm_(c); e = clean(e); if (!c || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e) || /dummy@/.test(e)) return; (map[c] = map[c] || {})[e.toLowerCase()] = e; };
+  list.slice(1).forEach(r => addCustomerEmail(listEmailsByCustomer, r[16], r[1]));
+  stores.slice(2).forEach(s => { if (s[CONF_S.mailOrPost] === "メール") addCustomerEmail(storeEmailsByCustomer, s[CONF_S.company], s[CONF_S.email]); });
 
   const groups = {}, order = [];
   stores.slice(2).forEach((s, idx) => {
     if (!s[CONF_S.no] || !s[CONF_S.name]) return;
     if (s[CONF_S.no] === "新規" && numberedNames[confNorm_(s[CONF_S.name])]) return;
+    if (skip.indexOf(confNorm_(s[CONF_S.name])) !== -1) return;
     const tabRow = scheduleByKey[s[CONF_S.no] + confNorm_(s[CONF_S.name])];
     if (!tabRow) throw new Error(`「${CONF_SCHEDULE_SHEET_NAME}」に、店舗別シート${idx + 3}行目の店舗（${s[CONF_S.no]} ${s[CONF_S.name]}）がありません。店舗別シートに足した行と同じ位置に、タブにも行を足して、上の行の式をコピーしてください。`);
     const name = s[CONF_S.name], vendor = s[CONF_S.vendor];
@@ -139,10 +154,13 @@ function listConfirmMailTargets() {
     if (!email && !flags.length && s[CONF_S.mailOrPost] === "メール") email = clean(s[CONF_S.email]);
     const customer = (listRow && listRow[16]) || s[CONF_S.company] || "";
     if (!email && s[CONF_S.no] === "新規") {
-      const found = Object.values(emailsByCustomer[confNorm_(customer)] || {});
+      const c = confNorm_(customer);
+      let found = Object.values(listEmailsByCustomer[c] || {});
+      if (!found.length) found = Object.values(storeEmailsByCustomer[c] || {});
       if (found.length === 1) email = found[0];
       else if (found.length > 1) flags.push(`12月新規で、同じ契約者のアドレスが複数（${found.join("、")}）`);
     }
+    if (overrides[confNorm_(name)]) email = overrides[confNorm_(name)];
     if (changed[confNorm_(name)]) email = changed[confNorm_(name)];   // 送付先アドレスの変更が最優先
     const address = (listRow && listRow[17]) || `${clean(s[CONF_S.pref])} ${clean(s[CONF_S.bldg])}`.trim();
 
