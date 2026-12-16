@@ -24,6 +24,8 @@ const CONF_LOG_SHEET_NAME = "確定連絡 送信記録";
 const CONF_MODE_PROPERTY = "CONFIRM_MAIL_MODE";
 const CONF_TIME_LIMIT_MS = 4.5 * 60 * 1000;
 const CONF_TEST_COUNT = 3;
+// この業者の店舗を含む宛先は、いったん送らない（要確認に「保留」と出る）
+const CONF_HOLD_VENDORS = ["野口興業"];
 
 const CONF_SUBJECT = "【株式会社クリメン】年末年始（12/30〜1/3）特別回収の日程確定のお知らせ";
 const CONF_PERIOD_TEXT = "2026年12月30日(水)から2027年1月3日(日)";
@@ -51,7 +53,7 @@ const CONF_LOG_HEADER = ["宛先", "契約者", "対象店舗", "結果", "日�
 const CONF_TARGET_HEADER = ["宛先", "契約者", "店舗数", "特別回収ありの店舗数", "店舗", "業者と依頼書の状況", "要確認", "送信", "内容（JSON・編集しない）"];
 
 function confNorm_(text) { return String(text || "").normalize("NFKC").replace(/\s/g, ""); }
-function confVendorKey_(text) { return confNorm_(text).replace(/株式会社|有限会社|合同会社|【追加分】/g, ""); }
+function confVendorKey_(text) { return confNorm_(text).replace(/株式会社|有限会社|合同会社|【追加[^】]*】/g, ""); }
 
 // 店舗1件の回収日（日付順）。「確定日程（お客様連絡用）」タブの1行から作る。
 // ○ と × の日だけメールに出す（ー はその店舗に関係ない日なので出さない。未回答は要確認）。fee は ○ の日の料金
@@ -82,27 +84,21 @@ function listConfirmMailTargets() {
   const ss = invGetSpreadsheet();
   const ops = SpreadsheetApp.openById(CONF_OPS_SPREADSHEET_ID);
   const stores = ops.getSheetByName(CONF_STORE_SHEET_NAME).getDataRange().getDisplayValues();
-  const hand = ops.getSheetByName(CONF_HAND_SHEET_NAME).getDataRange().getDisplayValues();
   const scheduleSheet = ops.getSheetByName(CONF_SCHEDULE_SHEET_NAME);
   if (!scheduleSheet) throw new Error(`「${CONF_SCHEDULE_SHEET_NAME}」タブが見つかりません。`);
   const schedule = scheduleSheet.getDataRange().getDisplayValues();
   const list = ss.getSheetByName(INV_LIST_SHEET_NAME).getDataRange().getDisplayValues();
-  const answers = ss.getSheetByName(RESP_OUTPUT_SHEET_NAME).getDataRange().getDisplayValues();
   const vendorList = SpreadsheetApp.openById(CONF_VENDOR_SPREADSHEET_ID).getSheetByName(CONF_VENDOR_LIST_SHEET_NAME).getDataRange().getDisplayValues();
 
   // 業者ごとの、依頼書の送信状況（【追加分】は、別に持つ）
   const vendorStatus = {}, addStatus = {};
   vendorList.slice(1).forEach(r => {
     if (!r[1]) return;
-    const target = String(r[1]).indexOf("【追加分】") === 0 ? addStatus : vendorStatus;
+    const target = /^【追加/.test(String(r[1])) ? addStatus : vendorStatus;
     target[confVendorKey_(r[1])] = r[4] === "送信済" ? "送付済" : "未送付";
   });
   const listByName = {};
   list.slice(1).forEach(r => { if (r[0]) (listByName[confNorm_(r[0])] = listByName[confNorm_(r[0])] || []).push(r); });
-  const answerByName = {};
-  answers.slice(1).forEach(r => { if (r[0]) answerByName[confNorm_(r[0])] = r; });
-  const handByKey = {};   // 契約番号＋店名（12月新規は、契約番号が「新規」のため）
-  hand.forEach(r => { if (r[CONF_H.no]) handByKey[r[CONF_H.no] + confNorm_(r[CONF_H.name])] = r; });
   const individual = EXTRA_DATE_EXCLUDE_CUSTOMERS.map(confNorm_);
 
   const groups = {}, order = [];
@@ -113,8 +109,6 @@ function listConfirmMailTargets() {
     const hits = listByName[confNorm_(name)] || [];
     const sameVendor = hits.filter(r => confVendorKey_(r[2]) === confVendorKey_(vendor));
     const listRow = (sameVendor.length ? sameVendor : hits).length === 1 ? (sameVendor.length ? sameVendor : hits)[0] : null;
-    const answerRow = answerByName[confNorm_(name)] || null;
-    const handRow = handByKey[s[CONF_S.no] + confNorm_(name)] || [];
     const flags = [];
 
     let email = listRow ? String(listRow[1] || "").trim() : "";
@@ -134,15 +128,7 @@ function listConfirmMailTargets() {
     if (s[CONF_S.no] === "新規" && addStatus[vk]) status = addStatus[vk];
     if (status !== "送付済" && built.days.some(d => d.cell === "○")) flags.push(`業者への依頼が${status}（${vendor}）`);
 
-    // フォームの回答と違うのに、手入力データに受領の記録も備考もない
-    if (answerRow) {
-      const pairs = [["12/30", CONF_S.d1230, CONF_A.d1230], ["12/31", CONF_S.d1231, CONF_A.d1231], ["1/2", CONF_S.d0102, CONF_A.d0102], ["1/3", CONF_S.d0103, CONF_A.d0103]];
-      const noRecord = !handRow[CONF_H.receivedAt] && !handRow[CONF_H.method] && !handRow[CONF_H.receiver] && !handRow[CONF_H.note];
-      pairs.forEach(p => {
-        const a = answerRow[p[2]], x = s[p[1]];
-        if ((a === "○" || a === "×") && (x === "○" || x === "×") && a !== x && noRecord) flags.push(`${p[0]}がフォームの回答（${a}）と違い、変更の記録がない（${name}）`);
-      });
-    }
+    // 締切後に手入力した値が優先なので、フォームの回答との違いは見ない
 
     const key = email ? email.toLowerCase() : `（宛先なし）${s[CONF_S.no]}${name}`;
     if (!groups[key]) { groups[key] = { email: email, customer: customer, stores: [], flags: [], vendors: {} }; order.push(key); }
@@ -152,6 +138,7 @@ function listConfirmMailTargets() {
     g.vendors[`${vendor}:${status}`] = true;
     if (!email) g.flags.push("メールアドレスなし");
     if (individual.some(c => confNorm_(customer).indexOf(c) !== -1)) g.flags.push("個別対応のお客様");
+    if (CONF_HOLD_VENDORS.some(h => vendor.indexOf(h) !== -1)) g.flags.push(`保留（${vendor}のお客様）`);
   });
 
   const rows = order.map(key => {
