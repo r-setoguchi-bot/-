@@ -153,7 +153,7 @@ function listConfirmMailTargets() {
     const vk = confVendorKey_(vendor);
     let status = vendorStatus[vk] || "依頼書なし";
     if (s[CONF_S.no] === "新規" && addStatus[vk]) status = addStatus[vk];
-    if (status !== "送付済" && built.days.some(d => d.cell === "○")) flags.push(`業者への依頼が${status}（${vendor}）`);
+    // 依頼書の状況は「業者と依頼書の状況」列に出すだけ（要確認にはしない。依頼は担当者が別途確認済み）
 
     // 締切後に手入力した値が優先なので、フォームの回答との違いは見ない
 
