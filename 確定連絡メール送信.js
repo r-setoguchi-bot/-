@@ -19,6 +19,7 @@ const CONF_STORE_SHEET_NAME = "店舗別(顧客からの回答入力)";
 const CONF_HAND_SHEET_NAME = "手入力データ";
 const CONF_SCHEDULE_SHEET_NAME = "確定日程（お客様連絡用）";   // メールの回収日は、このタブの値を使う
 const CONF_VENDOR_LIST_SHEET_NAME = "送付先一覧";
+const CONF_ADDRESS_CHANGE_SHEET_NAME = "最終送付先アドレス変更店舗";   // A列 店舗名、C列 変更後の送信先アドレス（運用のスプレッドシート）
 const CONF_TARGET_SHEET_NAME = "確定連絡 対象一覧";
 const CONF_LOG_SHEET_NAME = "確定連絡 送信記録";
 const CONF_MODE_PROPERTY = "CONFIRM_MAIL_MODE";
@@ -88,6 +89,12 @@ function listConfirmMailTargets() {
   if (!scheduleSheet) throw new Error(`「${CONF_SCHEDULE_SHEET_NAME}」タブが見つかりません。`);
   const schedule = scheduleSheet.getDataRange().getDisplayValues();
   const list = ss.getSheetByName(INV_LIST_SHEET_NAME).getDataRange().getDisplayValues();
+  const changeSheet = ops.getSheetByName(CONF_ADDRESS_CHANGE_SHEET_NAME);
+  const changed = {};   // 店舗名 → 変更後のアドレス（表の最初の空行まで）
+  if (changeSheet) {
+    const rowsC = changeSheet.getDataRange().getDisplayValues();
+    for (let i = 1; i < rowsC.length && rowsC[i][0]; i++) if (/@/.test(rowsC[i][2])) changed[confNorm_(rowsC[i][0])] = String(rowsC[i][2]).trim();
+  }
   const vendorList = SpreadsheetApp.openById(CONF_VENDOR_SPREADSHEET_ID).getSheetByName(CONF_VENDOR_LIST_SHEET_NAME).getDataRange().getDisplayValues();
 
   // 業者ごとの、依頼書の送信状況（【追加分】は、別に持つ）
@@ -100,10 +107,20 @@ function listConfirmMailTargets() {
   const listByName = {};
   list.slice(1).forEach(r => { if (r[0]) (listByName[confNorm_(r[0])] = listByName[confNorm_(r[0])] || []).push(r); });
   const individual = EXTRA_DATE_EXCLUDE_CUSTOMERS.map(confNorm_);
+  const clean = v => /^#N\/A$|^#REF!$/.test(String(v).trim()) ? "" : String(v || "").trim();
+  // 契約番号のある店舗の名前（12月新規の行と同じ店舗が、契約番号つきでもう1行ある場合は、新規の行を使わない）
+  const numberedNames = {};
+  stores.slice(2).forEach(s => { if (s[CONF_S.no] && s[CONF_S.no] !== "新規") numberedNames[confNorm_(s[CONF_S.name])] = true; });
+  // 契約者ごとのアドレス（12月新規でアドレスが取れないとき、同じ契約者のアドレスが1つだけなら使う）
+  const emailsByCustomer = {};
+  const addCustomerEmail = (c, e) => { c = confNorm_(c); e = clean(e); if (!c || !/@/.test(e) || /dummy@/.test(e)) return; (emailsByCustomer[c] = emailsByCustomer[c] || {})[e.toLowerCase()] = e; };
+  list.slice(1).forEach(r => addCustomerEmail(r[16], r[1]));
+  stores.slice(2).forEach(s => { if (s[CONF_S.mailOrPost] === "メール") addCustomerEmail(s[CONF_S.company], s[CONF_S.email]); });
 
   const groups = {}, order = [];
   stores.slice(2).forEach((s, idx) => {
     if (!s[CONF_S.no] || !s[CONF_S.name]) return;
+    if (s[CONF_S.no] === "新規" && numberedNames[confNorm_(s[CONF_S.name])]) return;
     const tabRow = schedule[idx + 2] || [];
     const name = s[CONF_S.name], vendor = s[CONF_S.vendor];
     const hits = listByName[confNorm_(name)] || [];
@@ -112,9 +129,15 @@ function listConfirmMailTargets() {
     const flags = [];
 
     let email = listRow ? String(listRow[1] || "").trim() : "";
-    if (!email && s[CONF_S.mailOrPost] === "メール") email = String(s[CONF_S.email] || "").trim();
+    if (!email && s[CONF_S.mailOrPost] === "メール") email = clean(s[CONF_S.email]);
     const customer = (listRow && listRow[16]) || s[CONF_S.company] || "";
-    const address = (listRow && listRow[17]) || `${s[CONF_S.pref]} ${s[CONF_S.bldg]}`.trim();
+    if (!email && s[CONF_S.no] === "新規") {
+      const found = Object.values(emailsByCustomer[confNorm_(customer)] || {});
+      if (found.length === 1) email = found[0];
+      else if (found.length > 1) flags.push(`12月新規で、同じ契約者のアドレスが複数（${found.join("、")}）`);
+    }
+    if (changed[confNorm_(name)]) email = changed[confNorm_(name)];   // 送付先アドレスの変更が最優先
+    const address = (listRow && listRow[17]) || `${clean(s[CONF_S.pref])} ${clean(s[CONF_S.bldg])}`.trim();
 
     if (tabRow[CONF_T.no] !== s[CONF_S.no] || tabRow[CONF_T.name] !== s[CONF_S.name]) {
       throw new Error(`「${CONF_SCHEDULE_SHEET_NAME}」の${idx + 3}行目が、店舗別シートの${idx + 3}行目（${s[CONF_S.name]}）とずれています。行を足したり消したりしていないか確認してください。`);
