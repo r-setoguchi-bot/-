@@ -35,7 +35,7 @@ const CONF_PERIOD_TEXT = "2026年12月30日(水)から2027年1月3日(日)";
 const CONF_S = { no: 7, name: 8, company: 9, vendor: 12, note: 26, d1230: 29, d1231: 30, d0102: 32, d0103: 33, d0104: 34, mailOrPost: 43, pref: 45, bldg: 46, email: 47 };
 // 手入力データの列（0始まり）
 const CONF_H = { no: 7, name: 8, receivedAt: 15, method: 16, receiver: 17, note: 26 };
-// 「確定日程（お客様連絡用）」タブの列（0始まり）。行は店舗別シートと同じ並び（3行目から）
+// 「確定日程（お客様連絡用）」タブの列（0始まり）。店舗は 契約番号＋店名 で店舗別シートと突き合わせる
 const CONF_T = { no: 0, name: 1, vendor: 3, diff: 13 };
 const CONF_T_DAYS = [
   { col: 4, key: 1228, label: "12月28日(月)", short: "12/28" },
@@ -88,6 +88,8 @@ function listConfirmMailTargets() {
   const scheduleSheet = ops.getSheetByName(CONF_SCHEDULE_SHEET_NAME);
   if (!scheduleSheet) throw new Error(`「${CONF_SCHEDULE_SHEET_NAME}」タブが見つかりません。`);
   const schedule = scheduleSheet.getDataRange().getDisplayValues();
+  const scheduleByKey = {};   // 契約番号＋店名 → タブの行（店舗別シートに行が足されても、ずれないように）
+  schedule.slice(2).forEach(r => { if (r[CONF_T.name]) scheduleByKey[r[CONF_T.no] + confNorm_(r[CONF_T.name])] = r; });
   const list = ss.getSheetByName(INV_LIST_SHEET_NAME).getDataRange().getDisplayValues();
   const changeSheet = ops.getSheetByName(CONF_ADDRESS_CHANGE_SHEET_NAME);
   const changed = {};   // 店舗名 → 変更後のアドレス（表の最初の空行まで）
@@ -121,7 +123,8 @@ function listConfirmMailTargets() {
   stores.slice(2).forEach((s, idx) => {
     if (!s[CONF_S.no] || !s[CONF_S.name]) return;
     if (s[CONF_S.no] === "新規" && numberedNames[confNorm_(s[CONF_S.name])]) return;
-    const tabRow = schedule[idx + 2] || [];
+    const tabRow = scheduleByKey[s[CONF_S.no] + confNorm_(s[CONF_S.name])];
+    if (!tabRow) throw new Error(`「${CONF_SCHEDULE_SHEET_NAME}」に、店舗別シート${idx + 3}行目の店舗（${s[CONF_S.no]} ${s[CONF_S.name]}）がありません。店舗別シートに足した行と同じ位置に、タブにも行を足して、上の行の式をコピーしてください。`);
     const name = s[CONF_S.name], vendor = s[CONF_S.vendor];
     const hits = listByName[confNorm_(name)] || [];
     const sameVendor = hits.filter(r => confVendorKey_(r[2]) === confVendorKey_(vendor));
@@ -139,9 +142,6 @@ function listConfirmMailTargets() {
     if (changed[confNorm_(name)]) email = changed[confNorm_(name)];   // 送付先アドレスの変更が最優先
     const address = (listRow && listRow[17]) || `${clean(s[CONF_S.pref])} ${clean(s[CONF_S.bldg])}`.trim();
 
-    if (tabRow[CONF_T.no] !== s[CONF_S.no] || tabRow[CONF_T.name] !== s[CONF_S.name]) {
-      throw new Error(`「${CONF_SCHEDULE_SHEET_NAME}」の${idx + 3}行目が、店舗別シートの${idx + 3}行目（${s[CONF_S.name]}）とずれています。行を足したり消したりしていないか確認してください。`);
-    }
     const built = confStoreDays_(tabRow);
     built.flags.forEach(f => flags.push(f));
 
