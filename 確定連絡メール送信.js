@@ -132,7 +132,11 @@ function listConfirmMailTargets() {
     const flags = [];
 
     let email = listRow ? String(listRow[1] || "").trim() : "";
-    if (!email && s[CONF_S.mailOrPost] === "メール") email = clean(s[CONF_S.email]);
+    if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {   // 「メール不通」などの書き込み
+      flags.push(`リストの宛先欄が「${email}」（${name}）`);
+      email = "";
+    }
+    if (!email && !flags.length && s[CONF_S.mailOrPost] === "メール") email = clean(s[CONF_S.email]);
     const customer = (listRow && listRow[16]) || s[CONF_S.company] || "";
     if (!email && s[CONF_S.no] === "新規") {
       const found = Object.values(emailsByCustomer[confNorm_(customer)] || {});
