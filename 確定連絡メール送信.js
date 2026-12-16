@@ -65,7 +65,7 @@ const CONF_A = { name: 0, d1230: 3, d1231: 4, d0102: 6, d0103: 7, d1229: 20, d01
 const CONF_LOG_HEADER = ["宛先", "契約者", "対象店舗", "結果", "日時"];
 const CONF_TARGET_HEADER = ["宛先", "契約者", "店舗数", "特別回収ありの店舗数", "店舗", "業者と依頼書の状況", "要確認", "送信", "内容（JSON・編集しない）"];
 
-// kintone の契約管理から、店舗名 → 送信先アドレス（12月新規で、シートにまだアドレスがない店舗用）。kintoneリスト作成.js の関数を使う
+// kintone の契約管理から、店舗名 → 送信先アドレスと店舗の住所（契約住所）。kintoneリスト作成.js の関数を使う
 function confKintoneEmails_() {
   const config = klistGetKintoneConfig();
   const codes = klistResolveFieldCodes(config);
@@ -74,9 +74,10 @@ function confKintoneEmails_() {
     const name = confNorm_(klistValue(rec, codes.storeName));
     if (!name) return;
     const picked = klistPickEmail(codes.emails.map(e => ({ label: e.label, raw: klistValue(rec, e.code) })));
-    if (!picked.email) return;
+    const address = klistBuildAddress(rec);   // 契約の住所（店舗の住所）。送付先別の住所は使わない
+    if (!picked.email && !address) return;
     const active = klistValue(rec, codes.contractType) === KLIST_TARGET_CONTRACT_TYPE;
-    if (!byName[name] || (active && !byName[name].active)) byName[name] = { email: picked.email, active: active };
+    if (!byName[name] || (active && !byName[name].active)) byName[name] = { email: picked.email || "", address: address, active: active };
   });
   return byName;
 }
@@ -159,6 +160,11 @@ function listConfirmMailTargets() {
     const hit = kintoneEmails[confNorm_(name)];
     return hit ? hit.email : "";
   };
+  const kintoneAddress = name => {   // 店舗の住所（kintone の契約住所）
+    kintoneEmail(name);
+    const hit = kintoneEmails[confNorm_(name)];
+    return hit ? hit.address : "";
+  };
 
   const groups = {}, order = [];
   stores.slice(2).forEach((s, idx) => {
@@ -193,7 +199,8 @@ function listConfirmMailTargets() {
       for (let i = flags.length - 1; i >= 0; i--) if (/^リストの宛先欄が/.test(flags[i])) flags.splice(i, 1);
     }
     if (changed[confNorm_(name)]) email = changed[confNorm_(name)];   // 送付先アドレスの変更が最優先
-    const address = (listRow && listRow[17]) || `${clean(s[CONF_S.pref])} ${clean(s[CONF_S.bldg])}`.trim();
+    // 店舗の住所：リストのR列（店舗の住所）→ kintone の契約住所。店舗別シートの住所は請求書の送付先なので使わない
+    const address = (listRow && listRow[17]) || kintoneAddress(name) || "";
 
     const built = confStoreDays_(tabRow);
     built.flags.forEach(f => flags.push(f));
@@ -352,6 +359,146 @@ function startConfirmMails() {
       if (result === INV_RESULT_SENT) { sentCount++; Utilities.sleep(INV_GRAPH_INTERVAL_MS); } else { failedCount++; }
     }
     console.log(`今回 ${sentCount} 通送信（失敗 ${failedCount} 件）。` + (remaining > 0 ? `残り ${remaining} 件は、もう一度 startConfirmMails を実行してください。` : "「送信」が ○ の宛先は、すべて完了しました。") + `記録は「${CONF_LOG_SHEET_NAME}」シートにあります。`);
+  } finally {
+    try { lock.releaseLock(); } catch (e) { /* 影響なし */ }
+  }
+}
+
+// ===== 住所の訂正（12/16 送信分） =====
+// 一部の店舗で、店舗の住所ではなく、請求書の送付先の住所をメールに載せてしまったため、訂正する。
+//   1. fixConfirmAddresses を実行
+//      ・「確定連絡 対象一覧」の各店舗の住所を、kintone の契約住所（店舗の住所）と比べる
+//      ・違っていた店舗を「確定連絡 住所チェック」シートに書き出す（送信済の宛先かどうかも出す）
+//      ・「確定連絡 対象一覧」の住所を正しい住所に直す（直す前のシートは「確定連絡 対象一覧（訂正前）」に残す）
+//        → まだ送っていない宛先は、このあと startConfirmMails を実行すれば、正しい住所で送られる
+//   2. sendTestAddressCorrection を実行 → 訂正メールの先頭1通分を INVITE_TEST_TO だけに送る
+//   3. CONFIRM_MAIL_MODE が on のときに sendAddressCorrectionMails を実行
+//      → 「住所チェック」で「違う」かつ送信済の宛先にだけ、【訂正】メールを送る（「確定連絡 訂正送信記録」で二重送信を防ぐ）
+const CONF_ADDR_CHECK_SHEET_NAME = "確定連絡 住所チェック";
+const CONF_ADDR_BACKUP_SHEET_NAME = "確定連絡 対象一覧（訂正前）";
+const CONF_FIX_LOG_SHEET_NAME = "確定連絡 訂正送信記録";
+const CONF_ADDR_CHECK_HEADER = ["判定", "送信済", "宛先", "契約者", "店舗", "メールに載せた住所", "正しい住所（kintone 契約住所）", "訂正メール"];
+
+function confAddrKey_(text) {
+  return String(text || "").normalize("NFKC").replace(/〒?\d{3}-?\d{4}/g, "").replace(/[\s　]/g, "").replace(/[ー−‐―]/g, "-");
+}
+
+function fixConfirmAddresses() {
+  const ss = invGetSpreadsheet();
+  const target = ss.getSheetByName(CONF_TARGET_SHEET_NAME);
+  if (!target || target.getLastRow() < 2) throw new Error(`「${CONF_TARGET_SHEET_NAME}」がありません。`);
+  if (!ss.getSheetByName(CONF_ADDR_BACKUP_SHEET_NAME)) target.copyTo(ss).setName(CONF_ADDR_BACKUP_SHEET_NAME);   // 1回目だけ、直す前を残す
+
+  const kintone = confKintoneEmails_();
+  const list = ss.getSheetByName(INV_LIST_SHEET_NAME).getDataRange().getDisplayValues();
+  const listAddr = {};
+  list.slice(1).forEach(r => { if (r[0] && r[17]) listAddr[confNorm_(r[0])] = String(r[17]).trim(); });
+  const sent = new Set();
+  const logSheet = ss.getSheetByName(CONF_LOG_SHEET_NAME);
+  if (logSheet && logSheet.getLastRow() > 1) logSheet.getRange(2, 1, logSheet.getLastRow() - 1, 4).getDisplayValues()
+    .forEach(r => { if (r[3] === INV_RESULT_SENT) sent.add(r[0].toLowerCase()); });
+
+  const range = target.getRange(2, 1, target.getLastRow() - 1, CONF_TARGET_HEADER.length);
+  const rows = range.getDisplayValues();
+  const check = [];
+  let changedRows = 0, unknown = 0;
+  rows.forEach(r => {
+    const email = String(r[0] || "").trim();
+    const data = JSON.parse(r[8]);
+    let changed = false;
+    data.stores.forEach(st => {
+      const k = kintone[confNorm_(st.name)];
+      const right = (k && k.address) || listAddr[confNorm_(st.name)] || "";
+      const isSent = email && sent.has(email.toLowerCase()) ? "○" : "";
+      if (!right) { unknown++; check.push(["kintoneになし", isSent, email, data.customer, st.name, st.address || "", "", ""]); return; }
+      if (confAddrKey_(st.address) === confAddrKey_(right)) return;
+      check.push([st.address ? "違う" : "住所なし→追加", isSent, email, data.customer, st.name, st.address || "", right, ""]);
+      st.address = right;
+      changed = true;
+    });
+    if (changed) { r[8] = JSON.stringify(data); changedRows++; }
+  });
+  range.setValues(rows);
+
+  let out = ss.getSheetByName(CONF_ADDR_CHECK_SHEET_NAME);
+  if (!out) out = ss.insertSheet(CONF_ADDR_CHECK_SHEET_NAME);
+  out.clear();
+  out.getRange(1, 1, 1, CONF_ADDR_CHECK_HEADER.length).setValues([CONF_ADDR_CHECK_HEADER]);
+  check.sort((a, b) => (b[0] === "違う") - (a[0] === "違う") || (b[1] === "○") - (a[1] === "○") || String(a[3]).localeCompare(String(b[3]), "ja"));
+  if (check.length) out.getRange(2, 1, check.length, CONF_ADDR_CHECK_HEADER.length).setValues(check);
+  const wrongSent = check.filter(c => c[0] === "違う" && c[1] === "○");
+  console.log(`住所が違っていた店舗：${check.filter(c => c[0] === "違う").length} 件（うち送信済 ${wrongSent.length} 件、宛先 ${new Set(wrongSent.map(c => c[2])).size} 通）。` +
+    `住所なし→追加：${check.filter(c => c[0] === "住所なし→追加").length} 件。kintoneになし：${unknown} 件。` +
+    `「${CONF_TARGET_SHEET_NAME}」の ${changedRows} 行の住所を直しました。詳細は「${CONF_ADDR_CHECK_SHEET_NAME}」シート。`);
+}
+
+// 訂正メールの対象（「違う」かつ送信済の宛先）。中身は、住所を直したあとの「確定連絡 対象一覧」から作る
+function confFixTargets_() {
+  const ss = invGetSpreadsheet();
+  const check = ss.getSheetByName(CONF_ADDR_CHECK_SHEET_NAME);
+  if (!check || check.getLastRow() < 2) throw new Error(`先に fixConfirmAddresses を実行してください。`);
+  const emails = new Set();
+  check.getRange(2, 1, check.getLastRow() - 1, CONF_ADDR_CHECK_HEADER.length).getDisplayValues()
+    .forEach(r => { if (r[0] === "違う" && r[1] === "○" && r[2]) emails.add(r[2].toLowerCase()); });
+  return confTargets_().filter(t => t.email && emails.has(t.email.toLowerCase()));
+}
+
+function confBuildFixMail_(t) {
+  const m = confBuildMail_(t);
+  const note = "先日お送りした「年末年始（12/30〜1/3）特別回収の日程確定のお知らせ」におきまして、店舗のご住所に誤りがございました。" +
+    "大変申し訳ございません。正しいご住所にて、改めてお送りいたします。回収日と料金に変更はございません。";
+  return {
+    subject: "【訂正】" + m.subject,
+    body: note + "\n\n" + m.body,
+    htmlBody: `<p style="font-family:sans-serif;font-size:14px;line-height:1.7;color:#c62828;font-weight:bold;">${note}</p>` + m.htmlBody
+  };
+}
+
+function sendTestAddressCorrection() {
+  const testTo = String(PropertiesService.getScriptProperties().getProperty(INV_TEST_TO_PROPERTY) || "").trim();
+  if (!testTo) throw new Error(`スクリプトプロパティ ${INV_TEST_TO_PROPERTY} にテスト用のメールアドレスを設定してください。`);
+  const t = confFixTargets_()[0];
+  if (!t) { console.log("訂正メールの対象はありません。"); return; }
+  const m = confBuildFixMail_(t);
+  respGraphSend_({ to: testTo, subject: "【テスト】" + m.subject, body: `（テスト送信です。本来の宛先: ${t.email}）\n\n` + m.body,
+    htmlBody: `<p style="color:#888;">（テスト送信です。本来の宛先: ${t.email}）</p>` + m.htmlBody });
+  console.log(`訂正メールのテストを ${testTo} に送りました（本来の宛先: ${t.email}）。訂正メールの対象は全部で ${confFixTargets_().length} 通です。`);
+}
+
+function sendAddressCorrectionMails() {
+  const props = PropertiesService.getScriptProperties();
+  if (String(props.getProperty(CONF_MODE_PROPERTY) || "").trim().toLowerCase() !== "on") {
+    console.log(`スクリプトプロパティ ${CONF_MODE_PROPERTY} が on ではないため、送信しません。`);
+    return;
+  }
+  const lock = LockService.getUserLock();
+  if (!lock.tryLock(10 * 1000)) { console.log("別の処理が動いているためスキップしました。少し待って、もう一度実行してください。"); return; }
+  const startTime = Date.now();
+  let sentCount = 0, failedCount = 0, remaining = 0;
+  try {
+    const ss = invGetSpreadsheet();
+    let logSheet = ss.getSheetByName(CONF_FIX_LOG_SHEET_NAME);
+    if (!logSheet) { logSheet = ss.insertSheet(CONF_FIX_LOG_SHEET_NAME); logSheet.appendRow(CONF_LOG_HEADER); }
+    const logged = new Set();
+    if (logSheet.getLastRow() > 1) logSheet.getRange(2, 1, logSheet.getLastRow() - 1, 4).getDisplayValues()
+      .forEach(r => { if (r[3] === INV_RESULT_SENT) logged.add(r[0].toLowerCase()); });
+    const targets = confFixTargets_().filter(t => !logged.has(t.email.toLowerCase()));
+    for (let n = 0; n < targets.length; n++) {
+      if (Date.now() - startTime > CONF_TIME_LIMIT_MS) { remaining = targets.length - n; break; }
+      const t = targets[n];
+      let result = INV_RESULT_SENT;
+      try {
+        const m = confBuildFixMail_(t);
+        respGraphSend_({ to: t.email, subject: m.subject, body: m.body, htmlBody: m.htmlBody });
+      } catch (e) {
+        console.error(`メールを送れませんでした: ${t.email} / ${e}`);
+        result = INV_RESULT_FAILED;
+      }
+      logSheet.appendRow([t.email, t.customer, t.storeNames.join("・"), result, invFormatNow()]);
+      SpreadsheetApp.flush();
+      if (result === INV_RESULT_SENT) { sentCount++; Utilities.sleep(INV_GRAPH_INTERVAL_MS); } else { failedCount++; }
+    }
+    console.log(`訂正メール：今回 ${sentCount} 通送信（失敗 ${failedCount} 件）。` + (remaining > 0 ? `残り ${remaining} 件は、もう一度 sendAddressCorrectionMails を実行してください。` : "すべて完了しました。") + `記録は「${CONF_FIX_LOG_SHEET_NAME}」シートにあります。`);
   } finally {
     try { lock.releaseLock(); } catch (e) { /* 影響なし */ }
   }
