@@ -1,5 +1,6 @@
 // ===== 年末年始の回収日程の「確定のお知らせ」メール =====
-// 店舗別シート（運用のスプレッドシート）の最終の値（手入力の上書きを含む）をもとに、お客様に、確定した回収日を、表で知らせる。
+// 運用のスプレッドシートの「確定日程（お客様連絡用）」タブの値をもとに、お客様に、確定した回収日を、表で知らせる。
+// （12/30〜1/3 は店舗別シートに連動。12/28・12/29・1/4 は対象の店舗だけ、今年のフォーム回答の値を入れてある）
 // 送信元は、案内メールと同じ（Microsoft Graph、MS_MAIL_SENDER）。HTML（表）とテキストの両方を作り、HTML で送る。
 // 宛先は「リスト」のメールアドレス（案内メールを送ったアドレス）。同じアドレスのお客様は、1通にまとめる。
 //
@@ -16,6 +17,7 @@ const CONF_OPS_SPREADSHEET_ID = "1Vmk9QL4rHjSWZZr4I-mXX0vGPdfbDf2kMLOQmCvo3kU"; 
 const CONF_VENDOR_SPREADSHEET_ID = "1u0pI_y7vJmWJEh0EWXRkdh76CRpKUaVfkWo7u1uuo6c";   // 【業者連絡用】（送付先一覧）
 const CONF_STORE_SHEET_NAME = "店舗別(顧客からの回答入力)";
 const CONF_HAND_SHEET_NAME = "手入力データ";
+const CONF_SCHEDULE_SHEET_NAME = "確定日程（お客様連絡用）";   // メールの回収日は、このタブの値を使う
 const CONF_VENDOR_LIST_SHEET_NAME = "送付先一覧";
 const CONF_TARGET_SHEET_NAME = "確定連絡 対象一覧";
 const CONF_LOG_SHEET_NAME = "確定連絡 送信記録";
@@ -30,6 +32,18 @@ const CONF_PERIOD_TEXT = "2026年12月30日(水)から2027年1月3日(日)";
 const CONF_S = { no: 7, name: 8, company: 9, vendor: 12, note: 26, d1230: 29, d1231: 30, d0102: 32, d0103: 33, d0104: 34, mailOrPost: 43, pref: 45, bldg: 46, email: 47 };
 // 手入力データの列（0始まり）
 const CONF_H = { no: 7, name: 8, receivedAt: 15, method: 16, receiver: 17, note: 26 };
+// 「確定日程（お客様連絡用）」タブの列（0始まり）。行は店舗別シートと同じ並び（3行目から）
+const CONF_T = { no: 0, name: 1, vendor: 3, diff: 13 };
+const CONF_T_DAYS = [
+  { col: 4, key: 1228, label: "12月28日(月)", short: "12/28" },
+  { col: 5, key: 1229, label: "12月29日(火)", short: "12/29" },
+  { col: 6, key: 1230, label: "12月30日(水)", short: "12/30" },
+  { col: 7, key: 1231, label: "12月31日(木)", short: "12/31" },
+  { col: 8, key: 1301, label: "1月1日(金)", short: "1/1" },
+  { col: 9, key: 1302, label: "1月2日(土)", short: "1/2" },
+  { col: 10, key: 1303, label: "1月3日(日)", short: "1/3" },
+  { col: 11, key: 1304, label: "1月4日(月)", short: "1/4" }
+];
 // 回答集計の列（0始まり）
 const CONF_A = { name: 0, d1230: 3, d1231: 4, d0102: 6, d0103: 7, d1229: 20, d0104: 21 };
 
@@ -39,39 +53,27 @@ const CONF_TARGET_HEADER = ["宛先", "契約者", "店舗数", "特別回収あ
 function confNorm_(text) { return String(text || "").normalize("NFKC").replace(/\s/g, ""); }
 function confVendorKey_(text) { return confNorm_(text).replace(/株式会社|有限会社|合同会社|【追加分】/g, ""); }
 
-// 店舗1件の回収日（日付順）。cell は ○ か ×。fee は ○ の日の料金
-function confStoreDays_(storeRow, listRow, answerRow) {
-  const v = storeRow[CONF_S.vendor];
+// 店舗1件の回収日（日付順）。「確定日程（お客様連絡用）」タブの1行から作る。
+// ○ と × の日だけメールに出す（ー はその店舗に関係ない日なので出さない。未回答は要確認）。fee は ○ の日の料金
+function confStoreDays_(tabRow) {
+  const v = String(tabRow[CONF_T.vendor] || "");
+  const name = tabRow[CONF_T.name];
   const baseFee = FORM_VENDOR_FEES[v] || FORM_DEFAULT_FEE;
   const flags = [];
-  const days = [
-    { key: 1230, label: "12月30日(水)", cell: storeRow[CONF_S.d1230] },
-    { key: 1231, label: "12月31日(木)", cell: storeRow[CONF_S.d1231] },
-    { key: 1301, label: "1月1日(金)", cell: "×" },
-    { key: 1302, label: "1月2日(土)", cell: storeRow[CONF_S.d0102] },
-    { key: 1303, label: "1月3日(日)", cell: storeRow[CONF_S.d0103] }
-  ].map(d => ({ key: d.key, label: d.label, cell: d.cell === "○" ? "○" : "×", fee: baseFee }));
-
-  // 光栄和の 12/29（「リスト」の S列が ○ の店舗。回答は「回答集計」の 12月29日(火)）
-  if (v.indexOf("光栄和") !== -1 && listRow && listRow[EXTRA_DATE_COLS[0]] === "○") {
-    const a = answerRow ? answerRow[CONF_A.d1229] : "";
-    if (a === "○" || a === "×") days.push({ key: 1229, label: "12月29日(火)", cell: a, fee: (EXTRA_DATE_VENDOR_FEES["12月29日(火)"] || {})["光栄和"] || baseFee });
-    else flags.push(`12/29が未回答（${storeRow[CONF_S.name]}）`);
-  }
-  // イーブライト：備考の「28、29日」の取り決め
-  if (v.indexOf("イーブライト") !== -1 && /28.?29日/.test(String(storeRow[CONF_S.note]).normalize("NFKC"))) {
-    days.push({ key: 1228, label: "12月28日(月)", cell: "○", fee: "要確認" }, { key: 1229, label: "12月29日(火)", cell: "○", fee: "要確認" });
-    flags.push(`12/28・12/29のお客様の料金が未定（${storeRow[CONF_S.name]}）`);
-  }
-  // 野口興業の 1/4（店舗別の 1/4 の値。フォームの回答と違えば、要確認）
-  if (v.indexOf("野口興業") !== -1) {
-    const s = storeRow[CONF_S.d0104];
-    if (s === "○" || s === "×") days.push({ key: 1304, label: "1月4日(月)", cell: s, fee: baseFee });
-    else flags.push(`1/4が未回答（${storeRow[CONF_S.name]}）`);
-    const a = answerRow ? answerRow[CONF_A.d0104] : "";
-    if ((a === "○" || a === "×") && (s === "○" || s === "×") && a !== s) flags.push(`1/4がフォームの回答（${a}）と違う（${storeRow[CONF_S.name]}）`);
-  }
-  days.sort((x, y) => x.key - y.key);
+  const days = [];
+  CONF_T_DAYS.forEach(d => {
+    const cell = String(tabRow[d.col] || "").trim();
+    if (cell === "ー" || cell === "") return;
+    if (cell !== "○" && cell !== "×") { flags.push(`${d.short}が${cell}（${name}）`); return; }
+    let fee = baseFee;
+    if (d.key === 1229 && v.indexOf("光栄和") !== -1) fee = (EXTRA_DATE_VENDOR_FEES["12月29日(火)"] || {})["光栄和"] || baseFee;
+    if ((d.key === 1228 || d.key === 1229) && v.indexOf("イーブライト") !== -1) {
+      fee = "要確認";
+      if (cell === "○") flags.push(`${d.short}の料金が未定（${name}）`);
+    }
+    days.push({ key: d.key, label: d.label, cell: cell, fee: fee });
+  });
+  if (tabRow[CONF_T.diff]) flags.push(`業者への依頼と違う：${tabRow[CONF_T.diff]}（${name}）`);
   return { days: days, flags: flags };
 }
 
@@ -81,6 +83,9 @@ function listConfirmMailTargets() {
   const ops = SpreadsheetApp.openById(CONF_OPS_SPREADSHEET_ID);
   const stores = ops.getSheetByName(CONF_STORE_SHEET_NAME).getDataRange().getDisplayValues();
   const hand = ops.getSheetByName(CONF_HAND_SHEET_NAME).getDataRange().getDisplayValues();
+  const scheduleSheet = ops.getSheetByName(CONF_SCHEDULE_SHEET_NAME);
+  if (!scheduleSheet) throw new Error(`「${CONF_SCHEDULE_SHEET_NAME}」タブが見つかりません。`);
+  const schedule = scheduleSheet.getDataRange().getDisplayValues();
   const list = ss.getSheetByName(INV_LIST_SHEET_NAME).getDataRange().getDisplayValues();
   const answers = ss.getSheetByName(RESP_OUTPUT_SHEET_NAME).getDataRange().getDisplayValues();
   const vendorList = SpreadsheetApp.openById(CONF_VENDOR_SPREADSHEET_ID).getSheetByName(CONF_VENDOR_LIST_SHEET_NAME).getDataRange().getDisplayValues();
@@ -101,8 +106,9 @@ function listConfirmMailTargets() {
   const individual = EXTRA_DATE_EXCLUDE_CUSTOMERS.map(confNorm_);
 
   const groups = {}, order = [];
-  stores.slice(2).forEach(s => {
+  stores.slice(2).forEach((s, idx) => {
     if (!s[CONF_S.no] || !s[CONF_S.name]) return;
+    const tabRow = schedule[idx + 2] || [];
     const name = s[CONF_S.name], vendor = s[CONF_S.vendor];
     const hits = listByName[confNorm_(name)] || [];
     const sameVendor = hits.filter(r => confVendorKey_(r[2]) === confVendorKey_(vendor));
@@ -116,7 +122,10 @@ function listConfirmMailTargets() {
     const customer = (listRow && listRow[16]) || s[CONF_S.company] || "";
     const address = (listRow && listRow[17]) || `${s[CONF_S.pref]} ${s[CONF_S.bldg]}`.trim();
 
-    const built = confStoreDays_(s, listRow, answerRow);
+    if (tabRow[CONF_T.no] !== s[CONF_S.no] || tabRow[CONF_T.name] !== s[CONF_S.name]) {
+      throw new Error(`「${CONF_SCHEDULE_SHEET_NAME}」の${idx + 3}行目が、店舗別シートの${idx + 3}行目（${s[CONF_S.name]}）とずれています。行を足したり消したりしていないか確認してください。`);
+    }
+    const built = confStoreDays_(tabRow);
     built.flags.forEach(f => flags.push(f));
 
     // 依頼書の状況（12月新規の店舗は【追加分】を見る）
