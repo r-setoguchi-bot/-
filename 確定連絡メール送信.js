@@ -34,7 +34,8 @@ const CONF_SKIP_STORES = ["元祖豚丼屋ＴＯＮＴＯＮ 足立店", "そば
 // 店舗ごとの送信先アドレスの指定（リストで名前が合わない店舗など）。「最終送付先アドレス変更店舗」タブの次に優先
 const CONF_EMAIL_OVERRIDES = {
   "ＤＡＭＤＥＥ ＴＯＫＹＯ ＨＡＩＲ ＬＯＵＮＧＥ 船橋店": "damdeebackoffice@gmail.com",   // 他のDAMDEEの店舗と同じ宛先
-  "楊國福 高円寺店": "yangguofu0775@gmail.com"   // kintone のアドレス
+  "楊國福 高円寺店": "yangguofu0775@gmail.com",   // kintone のアドレス
+  "ディーツフードプランニング株式会社": "soumu@deats.co.jp"   // リストは「メール不通」。店舗別・kintone のアドレス
 };
 // イーブライトの 12/28・12/29 の料金
 const CONF_EBRIGHT_EXTRA_FEE = "3,000円";
@@ -160,7 +161,10 @@ function listConfirmMailTargets() {
       if (found.length === 1) email = found[0];
       else if (found.length > 1) flags.push(`12月新規で、同じ契約者のアドレスが複数（${found.join("、")}）`);
     }
-    if (overrides[confNorm_(name)]) email = overrides[confNorm_(name)];
+    if (overrides[confNorm_(name)]) {
+      email = overrides[confNorm_(name)];
+      for (let i = flags.length - 1; i >= 0; i--) if (/^リストの宛先欄が/.test(flags[i])) flags.splice(i, 1);
+    }
     if (changed[confNorm_(name)]) email = changed[confNorm_(name)];   // 送付先アドレスの変更が最優先
     const address = (listRow && listRow[17]) || `${clean(s[CONF_S.pref])} ${clean(s[CONF_S.bldg])}`.trim();
 
