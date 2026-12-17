@@ -511,19 +511,38 @@ function sendAddressCorrectionMails() {
 //   3. sendGroupMails          … CONFIRM_MAIL_MODE が on のときだけ本番送信（送信済の契約者は送らない）
 // ============================================================
 const CONF_GROUP_LOG_SHEET_NAME = "確定連絡 個別対応送信記録";
+// label：記録用の名前（送信済の判定にも使う）
+// fromEmails：対象一覧のこの宛先の行だけ使う（省略すると、その契約者の全行）
+// addStores：ほかの行から追加で入れる店舗名　／　rename：メールに載せる店舗名の置き換え
 const CONF_GROUP_MAILS = [
-  { customer: "株式会社鶏ヤロー", to: ["toriyaro.nonaka@gmail.com", "shintarou.1021.ren@gmail.com"], cc: [] },
-  { customer: "株式会社ダイニングイノベーション", to: ["a-hiruma@dining-innovation.com"], cc: ["y-higashihara@dining-innovation.com"] }
+  { label: "鶏ヤロー", customer: "株式会社鶏ヤロー",
+    to: ["toriyaro.nonaka@gmail.com", "shintarou.1021.ren@gmail.com"], cc: [] },
+  { label: "ダイニングイノベーション 羊はち", customer: "株式会社ダイニングイノベーション",
+    fromEmails: ["y-higashihara@dining-innovation.com"], addStores: ["ＹＯＨＡＣＨＩ"],
+    rename: { "ＹＯＨＡＣＨＩ": "ジンギスカン羊はち 三軒茶屋店" },
+    to: ["a-hiruma@dining-innovation.com"], cc: ["y-higashihara@dining-innovation.com"] },
+  { label: "ダイニングイノベーション てっちゃん・こてつ", customer: "株式会社ダイニングイノベーション",
+    fromEmails: ["mori@dining-innovation.com"], to: ["mori@dining-innovation.com"], cc: [] },
+  { label: "ダイニングイノベーション ナッチャン", customer: "株式会社ダイニングイノベーション",
+    fromEmails: ["s-matsunuma@dining-innovation.com"], to: ["s-matsunuma@dining-innovation.com"], cc: [] }
 ];
 
 function confGroupTargets_() {
   const norm = s => String(s || "").normalize("NFKC").replace(/\s+/g, "");
   const all = confTargets_();
   return CONF_GROUP_MAILS.map(g => {
-    const rows = all.filter(t => norm(t.data.customer || t.customer) === norm(g.customer));
+    const mine = all.filter(t => norm(t.data.customer || t.customer) === norm(g.customer));
+    const from = g.fromEmails ? mine.filter(t => g.fromEmails.some(e => e.toLowerCase() === t.email.toLowerCase())) : mine;
     const stores = [];
-    rows.forEach(t => t.data.stores.forEach(st => { if (!stores.some(x => x.name === st.name)) stores.push(st); }));
-    return { group: g, data: { customer: g.customer, stores: stores }, storeNames: stores.map(st => st.name) };
+    const add = st => { if (!stores.some(x => x.name === st.name)) stores.push(st); };
+    if (g.addStores) mine.forEach(t => t.data.stores.forEach(st => { if (g.addStores.some(n => norm(n) === norm(st.name))) add(st); }));
+    from.forEach(t => t.data.stores.forEach(add));
+    const renamed = stores.map(st => {
+      const key = Object.keys(g.rename || {}).filter(k => norm(k) === norm(st.name))[0];
+      return key ? Object.assign({}, st, { name: g.rename[key] }) : st;
+    });
+    if (renamed.length === 0) throw new Error(`店舗が見つかりません：${g.label}`);
+    return { group: g, data: { customer: g.customer, stores: renamed }, storeNames: renamed.map(st => st.name) };
   });
 }
 
@@ -552,7 +571,7 @@ function confGraphSendMulti_(to, cc, subject, htmlBody) {
 function previewGroupMails() {
   confGroupTargets_().forEach(t => {
     const m = confBuildMail_(t);
-    console.log(`===== To: ${t.group.to.join(", ")}${t.group.cc.length ? " / CC: " + t.group.cc.join(", ") : ""}（${t.storeNames.length}店舗）\n件名：${m.subject}\n\n${m.body}`);
+    console.log(`===== ${t.group.label} / To: ${t.group.to.join(", ")}${t.group.cc.length ? " / CC: " + t.group.cc.join(", ") : ""}（${t.storeNames.length}店舗）\n件名：${m.subject}\n\n${m.body}`);
   });
 }
 
@@ -563,7 +582,7 @@ function sendTestGroupMails() {
     const m = confBuildMail_(t);
     const note = `（テスト送信です。本来の宛先 To: ${t.group.to.join(", ")}${t.group.cc.length ? " / CC: " + t.group.cc.join(", ") : ""}）`;
     confGraphSendMulti_([testTo], [], "【テスト】" + m.subject, `<p style="color:#888;">${note}</p>` + m.htmlBody);
-    console.log(`テストを ${testTo} に送りました：${t.group.customer}（${t.storeNames.length}店舗）${note}`);
+    console.log(`テストを ${testTo} に送りました：${t.group.label}（${t.storeNames.length}店舗）${note}`);
     Utilities.sleep(INV_GRAPH_INTERVAL_MS);
   });
 }
@@ -584,19 +603,19 @@ function sendGroupMails() {
     if (logSheet.getLastRow() > 1) logSheet.getRange(2, 1, logSheet.getLastRow() - 1, 4).getDisplayValues()
       .forEach(r => { if (r[3] === INV_RESULT_SENT) done.add(r[1]); });
     confGroupTargets_().forEach(t => {
-      if (done.has(t.group.customer)) { console.log(`送信済のためスキップ：${t.group.customer}`); return; }
+      if (done.has(t.group.label)) { console.log(`送信済のためスキップ：${t.group.label}`); return; }
       let result = INV_RESULT_SENT;
       try {
         const m = confBuildMail_(t);
         confGraphSendMulti_(t.group.to, t.group.cc, m.subject, m.htmlBody);
       } catch (e) {
-        console.error(`送れませんでした：${t.group.customer} / ${e}`);
+        console.error(`送れませんでした：${t.group.label} / ${e}`);
         result = INV_RESULT_FAILED;
       }
       const addr = t.group.to.join(", ") + (t.group.cc.length ? "（CC: " + t.group.cc.join(", ") + "）" : "");
-      logSheet.appendRow([addr, t.group.customer, t.storeNames.join("・"), result, invFormatNow()]);
+      logSheet.appendRow([addr, t.group.label, t.storeNames.join("・"), result, invFormatNow()]);
       SpreadsheetApp.flush();
-      console.log(`${result}：${t.group.customer}（${t.storeNames.length}店舗）→ ${addr}`);
+      console.log(`${result}：${t.group.label}（${t.storeNames.length}店舗）→ ${addr}`);
       Utilities.sleep(INV_GRAPH_INTERVAL_MS);
     });
   } finally {
