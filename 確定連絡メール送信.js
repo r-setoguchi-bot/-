@@ -354,7 +354,7 @@ function startConfirmMails() {
           result = INV_RESULT_FAILED;
         }
       }
-      logSheet.appendRow([t.email, t.customer, t.storeNames.join("・"), result, invFormatNow()]);
+      logSheet.appendRow([t.email, t.customer, t.storeNames.join("・"), result, invFormatNow(), JSON.stringify(t.data)]);
       SpreadsheetApp.flush();
       if (result === INV_RESULT_SENT) { sentCount++; Utilities.sleep(INV_GRAPH_INTERVAL_MS); } else { failedCount++; }
     }
@@ -626,7 +626,7 @@ function sendGroupMails() {
         result = INV_RESULT_FAILED;
       }
       const addr = t.group.to.join(", ") + (t.group.cc.length ? "（CC: " + t.group.cc.join(", ") + "）" : "");
-      logSheet.appendRow([addr, t.group.label, t.storeNames.join("・"), result, invFormatNow()]);
+      logSheet.appendRow([addr, t.group.label, t.storeNames.join("・"), result, invFormatNow(), JSON.stringify(t.data)]);
       SpreadsheetApp.flush();
       console.log(`${result}：${t.group.label}（${t.storeNames.length}店舗）→ ${addr}`);
       Utilities.sleep(INV_GRAPH_INTERVAL_MS);
@@ -634,4 +634,33 @@ function sendGroupMails() {
   } finally {
     try { lock.releaseLock(); } catch (e) { /* 影響なし */ }
   }
+}
+
+// ============================================================
+// 送った内容の控え・未送信の確認
+//   saveSentSnapshot   … いまの「確定連絡 対象一覧」を「確定連絡 対象一覧（12/16送信時）」に複製する（1回だけ。あれば何もしない）
+//   listUnsentTargets  … 「送信」が ○ で、まだ送信記録にない宛先をログに出す（送らない）
+// ============================================================
+const CONF_SNAPSHOT_SHEET_NAME = "確定連絡 対象一覧（12/16送信時）";
+
+function saveSentSnapshot() {
+  const ss = invGetSpreadsheet();
+  if (ss.getSheetByName(CONF_SNAPSHOT_SHEET_NAME)) { console.log(`「${CONF_SNAPSHOT_SHEET_NAME}」はすでにあるので、何もしません。`); return; }
+  const src = ss.getSheetByName(CONF_TARGET_SHEET_NAME);
+  if (!src) throw new Error(`「${CONF_TARGET_SHEET_NAME}」がありません。`);
+  src.copyTo(ss).setName(CONF_SNAPSHOT_SHEET_NAME);
+  console.log(`「${CONF_SNAPSHOT_SHEET_NAME}」を作りました（${src.getLastRow() - 1} 行）。`);
+}
+
+function listUnsentTargets() {
+  const logSheet = invGetSpreadsheet().getSheetByName(CONF_LOG_SHEET_NAME);
+  const logged = new Set();
+  if (logSheet && logSheet.getLastRow() > 1) logSheet.getRange(2, 1, logSheet.getLastRow() - 1, 4).getDisplayValues()
+    .forEach(r => { if (r[3] === INV_RESULT_SENT) logged.add(r[0].toLowerCase()); });
+  const all = confTargets_();
+  const unsent = all.filter(t => t.send && t.email && !logged.has(t.email.toLowerCase()));
+  unsent.forEach(t => console.log(`未送信：${t.email} / ${t.customer} / ${t.storeNames.length}店舗`));
+  console.log(`「送信」が ○ で未送信の宛先：${unsent.length} 通`);
+  const pending = all.filter(t => !t.send);
+  console.log(`「送信」が ○ でない行：${pending.length} 行`);
 }
