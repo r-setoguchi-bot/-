@@ -524,8 +524,19 @@ const CONF_GROUP_MAILS = [
   { label: "ダイニングイノベーション てっちゃん・こてつ", customer: "株式会社ダイニングイノベーション",
     fromEmails: ["mori@dining-innovation.com"], to: ["mori@dining-innovation.com"], cc: [] },
   { label: "ダイニングイノベーション ナッチャン", customer: "株式会社ダイニングイノベーション",
-    fromEmails: ["s-matsunuma@dining-innovation.com"], to: ["s-matsunuma@dining-innovation.com"], cc: [] }
+    fromEmails: ["s-matsunuma@dining-innovation.com"], to: ["s-matsunuma@dining-innovation.com"], cc: [] },
+  { label: "DineVita", customer: "ＤｉｎｅＶｉｔａ Ｇｒｏｕｐ株式会社",
+    to: ["sasagawa@dinevita.com"], cc: [] }
 ];
+
+// 個別対応送信記録で「送信済」になっている label
+function confGroupDone_() {
+  const done = new Set();
+  const sh = invGetSpreadsheet().getSheetByName(CONF_GROUP_LOG_SHEET_NAME);
+  if (sh && sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, 4).getDisplayValues()
+    .forEach(r => { if (r[3] === INV_RESULT_SENT) done.add(r[1]); });
+  return done;
+}
 
 function confGroupTargets_() {
   const norm = s => String(s || "").normalize("NFKC").replace(/\s+/g, "");
@@ -569,7 +580,8 @@ function confGraphSendMulti_(to, cc, subject, htmlBody) {
 }
 
 function previewGroupMails() {
-  confGroupTargets_().forEach(t => {
+  const done = confGroupDone_();
+  confGroupTargets_().filter(t => !done.has(t.group.label)).forEach(t => {
     const m = confBuildMail_(t);
     console.log(`===== ${t.group.label} / To: ${t.group.to.join(", ")}${t.group.cc.length ? " / CC: " + t.group.cc.join(", ") : ""}（${t.storeNames.length}店舗）\n件名：${m.subject}\n\n${m.body}`);
   });
@@ -578,7 +590,8 @@ function previewGroupMails() {
 function sendTestGroupMails() {
   const testTo = String(PropertiesService.getScriptProperties().getProperty(INV_TEST_TO_PROPERTY) || "").trim();
   if (!testTo) throw new Error(`スクリプトプロパティ ${INV_TEST_TO_PROPERTY} にテスト用のメールアドレスを設定してください。`);
-  confGroupTargets_().forEach(t => {
+  const done = confGroupDone_();
+  confGroupTargets_().filter(t => !done.has(t.group.label)).forEach(t => {
     const m = confBuildMail_(t);
     const note = `（テスト送信です。本来の宛先 To: ${t.group.to.join(", ")}${t.group.cc.length ? " / CC: " + t.group.cc.join(", ") : ""}）`;
     confGraphSendMulti_([testTo], [], "【テスト】" + m.subject, `<p style="color:#888;">${note}</p>` + m.htmlBody);
