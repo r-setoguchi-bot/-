@@ -26,7 +26,7 @@ const CONF_MODE_PROPERTY = "CONFIRM_MAIL_MODE";
 const CONF_TIME_LIMIT_MS = 4.5 * 60 * 1000;
 const CONF_TEST_COUNT = 3;
 // この業者の店舗を含む宛先は、いったん送らない（要確認に「保留」と出る）
-const CONF_HOLD_VENDORS = ["野口興業"];
+const CONF_HOLD_VENDORS = [];   // 野口興業の保留は 12/17 に解除
 // 個別に連絡するお客様（契約者名の一部。要確認に「個別対応」と出る）
 const CONF_INDIVIDUAL_CUSTOMERS = ["鶏ヤロー", "ＤｉｎｅＶｉｔａ", "ダイニングイノベーション"];
 // 送らない店舗（郵送のお客様など。対象一覧にも出さない）
