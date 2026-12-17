@@ -503,3 +503,103 @@ function sendAddressCorrectionMails() {
     try { lock.releaseLock(); } catch (e) { /* 影響なし */ }
   }
 }
+
+// ============================================================
+// 個別対応のお客様：契約者ごとに全店舗を1通にまとめて、指定の宛先（To / CC）に送る
+//   1. previewGroupMails       … 本文をログに出すだけ（送らない）
+//   2. sendTestGroupMails      … INVITE_TEST_TO だけに送る
+//   3. sendGroupMails          … CONFIRM_MAIL_MODE が on のときだけ本番送信（送信済の契約者は送らない）
+// ============================================================
+const CONF_GROUP_LOG_SHEET_NAME = "確定連絡 個別対応送信記録";
+const CONF_GROUP_MAILS = [
+  { customer: "株式会社鶏ヤロー", to: ["toriyaro.nonaka@gmail.com", "shintarou.1021.ren@gmail.com"], cc: [] },
+  { customer: "株式会社ダイニングイノベーション", to: ["a-hiruma@dining-innovation.com"], cc: ["y-higashihara@dining-innovation.com"] }
+];
+
+function confGroupTargets_() {
+  const norm = s => String(s || "").normalize("NFKC").replace(/\s+/g, "");
+  const all = confTargets_();
+  return CONF_GROUP_MAILS.map(g => {
+    const rows = all.filter(t => norm(t.data.customer || t.customer) === norm(g.customer));
+    const stores = [];
+    rows.forEach(t => t.data.stores.forEach(st => { if (!stores.some(x => x.name === st.name)) stores.push(st); }));
+    return { group: g, data: { customer: g.customer, stores: stores }, storeNames: stores.map(st => st.name) };
+  });
+}
+
+function confGraphSendMulti_(to, cc, subject, htmlBody) {
+  const rcpt = list => list.map(a => ({ emailAddress: { address: a } }));
+  const message = { subject: subject, body: { contentType: "HTML", content: htmlBody }, toRecipients: rcpt(to) };
+  if (cc && cc.length) message.ccRecipients = rcpt(cc);
+  const url = `https://graph.microsoft.com/v1.0/users/${encodeURIComponent(respGraphSetting_("MS_MAIL_SENDER"))}/sendMail`;
+  let lastText = "";
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const response = UrlFetchApp.fetch(url, {
+      method: "post", contentType: "application/json",
+      headers: { Authorization: "Bearer " + respGraphToken_() },
+      payload: JSON.stringify({ message: message, saveToSentItems: true }), muteHttpExceptions: true
+    });
+    const code = response.getResponseCode();
+    if (code === 202) return;
+    lastText = `HTTP ${code}: ${response.getContentText().slice(0, 300)}`;
+    if (code === 401) CacheService.getScriptCache().remove(RESP_GRAPH_TOKEN_CACHE_KEY);
+    else if (code === 429 || code === 503 || code === 504) Utilities.sleep(30 * 1000);
+    else break;
+  }
+  throw new Error(lastText);
+}
+
+function previewGroupMails() {
+  confGroupTargets_().forEach(t => {
+    const m = confBuildMail_(t);
+    console.log(`===== To: ${t.group.to.join(", ")}${t.group.cc.length ? " / CC: " + t.group.cc.join(", ") : ""}（${t.storeNames.length}店舗）\n件名：${m.subject}\n\n${m.body}`);
+  });
+}
+
+function sendTestGroupMails() {
+  const testTo = String(PropertiesService.getScriptProperties().getProperty(INV_TEST_TO_PROPERTY) || "").trim();
+  if (!testTo) throw new Error(`スクリプトプロパティ ${INV_TEST_TO_PROPERTY} にテスト用のメールアドレスを設定してください。`);
+  confGroupTargets_().forEach(t => {
+    const m = confBuildMail_(t);
+    const note = `（テスト送信です。本来の宛先 To: ${t.group.to.join(", ")}${t.group.cc.length ? " / CC: " + t.group.cc.join(", ") : ""}）`;
+    confGraphSendMulti_([testTo], [], "【テスト】" + m.subject, `<p style="color:#888;">${note}</p>` + m.htmlBody);
+    console.log(`テストを ${testTo} に送りました：${t.group.customer}（${t.storeNames.length}店舗）${note}`);
+    Utilities.sleep(INV_GRAPH_INTERVAL_MS);
+  });
+}
+
+function sendGroupMails() {
+  const props = PropertiesService.getScriptProperties();
+  if (String(props.getProperty(CONF_MODE_PROPERTY) || "").trim().toLowerCase() !== "on") {
+    console.log(`スクリプトプロパティ ${CONF_MODE_PROPERTY} が on ではないため、送信しません。`);
+    return;
+  }
+  const lock = LockService.getUserLock();
+  if (!lock.tryLock(10 * 1000)) { console.log("別の処理が動いているためスキップしました。"); return; }
+  try {
+    const ss = invGetSpreadsheet();
+    let logSheet = ss.getSheetByName(CONF_GROUP_LOG_SHEET_NAME);
+    if (!logSheet) { logSheet = ss.insertSheet(CONF_GROUP_LOG_SHEET_NAME); logSheet.appendRow(CONF_LOG_HEADER); }
+    const done = new Set();
+    if (logSheet.getLastRow() > 1) logSheet.getRange(2, 1, logSheet.getLastRow() - 1, 4).getDisplayValues()
+      .forEach(r => { if (r[3] === INV_RESULT_SENT) done.add(r[1]); });
+    confGroupTargets_().forEach(t => {
+      if (done.has(t.group.customer)) { console.log(`送信済のためスキップ：${t.group.customer}`); return; }
+      let result = INV_RESULT_SENT;
+      try {
+        const m = confBuildMail_(t);
+        confGraphSendMulti_(t.group.to, t.group.cc, m.subject, m.htmlBody);
+      } catch (e) {
+        console.error(`送れませんでした：${t.group.customer} / ${e}`);
+        result = INV_RESULT_FAILED;
+      }
+      const addr = t.group.to.join(", ") + (t.group.cc.length ? "（CC: " + t.group.cc.join(", ") + "）" : "");
+      logSheet.appendRow([addr, t.group.customer, t.storeNames.join("・"), result, invFormatNow()]);
+      SpreadsheetApp.flush();
+      console.log(`${result}：${t.group.customer}（${t.storeNames.length}店舗）→ ${addr}`);
+      Utilities.sleep(INV_GRAPH_INTERVAL_MS);
+    });
+  } finally {
+    try { lock.releaseLock(); } catch (e) { /* 影響なし */ }
+  }
+}
